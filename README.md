@@ -1,4 +1,4 @@
-﻿# Delphi FMX + Skia 高性能虚拟化卡片列表与声明式 UI DSL
+# Delphi FMX + Skia 高性能虚拟化卡片列表与声明式 UI DSL
 
 > 完整开发使用手册请查阅同一目录下的 [使用文档.md](使用文档.md)。
 

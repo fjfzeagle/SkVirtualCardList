@@ -854,8 +854,8 @@ begin
   if (not FIsLoading) and (not FIsRefreshing) and (not FIsLoadingMore) and FHasMore and (Assigned(FOnLoadMore) or Assigned(FOnPageFetch)) then
   begin
     TotalH := GetTotalContentHeight;
-    // 【核心修复 2】提前预留 1.2 倍视口高度进行静默拉取，绝不触碰底部的越界回弹物理区
-    if (TotalH > Height) and ((FScrollY + Height) >= (TotalH - (Height * 1.2))) then
+    // 当总高度超出视口，且滚动位置距离底部小于 200px 时，平滑预拉取下一页
+    if (TotalH > Height) and ((FScrollY + Height) >= (TotalH - 200)) then
     begin
       FIsLoadingMore := True;
       FTargetPageIndex := FPageIndex + 1;
@@ -923,6 +923,7 @@ begin
   FPressedIndex := -1;
   FPressedZoneID := -1;
   FIsScrollingToTop := False;
+  FIsLoading := False;
   FIsLoadingMore := False;
   FIsRefreshing := False;
   if FIsMouseDown or FBackToTopPressed then ReleaseCapture;
@@ -958,6 +959,7 @@ end;
 
 procedure TSkVirtualListView.FinishFetch(const ASuccess: Boolean; const AHasMore: Boolean);
 begin
+  FIsLoading := False;
   if ASuccess then
     FHasMore := AHasMore;
   if FIsRefreshing then
@@ -983,6 +985,7 @@ end;
 
 procedure TSkVirtualListView.FinishFetch(const ANewItemsCount: Integer; const ASuccess: Boolean);
 begin
+  FIsLoading := False;
   if ASuccess then
     FHasMore := (ANewItemsCount >= FPageSize);
   if FIsRefreshing then
@@ -1009,9 +1012,15 @@ end;
 procedure TSkVirtualListView.UpdateScrollTargets;
 var
   Targets: array[0..1] of TAniCalculations.TTarget;
+  MinY: Single;
 begin
+  if FIsRefreshing then
+    MinY := -60
+  else
+    MinY := 0;
+
   Targets[0].TargetType := TAniCalculations.TTargetType.Min;
-  Targets[0].Point := TPointD.Create(0, 0);
+  Targets[0].Point := TPointD.Create(0, MinY);
   Targets[1].TargetType := TAniCalculations.TTargetType.Max;
   Targets[1].Point := TPointD.Create(0, Max(0, GetTotalContentHeight - Height));
   FAniCalculations.SetTargets(Targets);
@@ -1400,22 +1409,26 @@ begin
     end
     else
     begin
-      // 触发纵向惯性物理甩动
-      FAniCalculations.MouseUp(X, Y);
-
       // 下拉刷新判定：若下拉超过 50px 且松手
       if FEnablePullRefresh and (not FIsLoading) and (not FIsLoadingMore) and (not FIsRefreshing) and (Assigned(FOnRefresh) or Assigned(FOnPageFetch)) and (FScrollY <= -50) then
       begin
         FIsRefreshing := True;
         FTargetPageIndex := 1;
         FScrollY := -60;
+        UpdateScrollTargets;
         FAniCalculations.ViewportPosition := TPointD.Create(0, -60);
         if Assigned(FOnPageFetch) then
           FOnPageFetch(Self, 1, True)
         else if Assigned(FOnRefresh) then
           FOnRefresh(Self);
       end
-      else if not FHasDragged then
+      else
+      begin
+        // 未触发下拉刷新时，交由惯性引擎计算物理甩动或弹性回弹
+        FAniCalculations.MouseUp(X, Y);
+      end;
+
+      if not FHasDragged then
       begin
         InternalHitTest(PointF(X, Y), HitIdx, HitZoneID);
         if (HitIdx >= 0) and Assigned(FOnItemClick) then

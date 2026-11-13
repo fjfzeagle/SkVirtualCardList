@@ -1,4 +1,4 @@
-﻿unit SkUiDsl;
+unit SkUiDsl;
 
 interface
 
@@ -388,9 +388,12 @@ type
   protected
     FSpanCount: Integer;
     FItemHeight: Single;
+    FAutoFitHeight: Boolean;
+    FExtraPaddingBottom: Single;
     FCache: TDictionary<TObject, TCachedLayout>;
   public
-    constructor Create(const ASpanCount: Integer = 1; const AItemHeight: Single = 142);
+    constructor Create(const ASpanCount: Integer = 1; const AItemHeight: Single = 142;
+      const AAutoFitHeight: Boolean = False);
     destructor Destroy; override;
     procedure ClearCache; virtual;
     procedure ClearItemCache(AItem: TObject); virtual;
@@ -400,6 +403,9 @@ type
     procedure DrawCard(const ACanvas: ISkCanvas; AContext: TSkRenderContext;
       AItem: TObject; const ARect: TRectF; AIsPressed: Boolean; APressedZoneID: Integer); virtual;
     function HitTestCard(AItem: TObject; const ARect: TRectF; const APoint: TPointF): Integer; virtual;
+
+    property AutoFitHeight: Boolean read FAutoFitHeight write FAutoFitHeight;
+    property ExtraPaddingBottom: Single read FExtraPaddingBottom write FExtraPaddingBottom;
 
     function CanSwipeImage(AItem: TObject; AZoneID: Integer; out AWidth: Single): Boolean; virtual;
     function CanAutoCruise(AItem: TObject; AZoneID: Integer; out AWidth: Single): Boolean; virtual;
@@ -2475,11 +2481,14 @@ end;
 
 { TDeclarativeCardRenderer }
 
-constructor TDeclarativeCardRenderer.Create(const ASpanCount: Integer; const AItemHeight: Single);
+constructor TDeclarativeCardRenderer.Create(const ASpanCount: Integer; const AItemHeight: Single;
+  const AAutoFitHeight: Boolean);
 begin
   inherited Create;
   FSpanCount := Max(1, ASpanCount);
   FItemHeight := AItemHeight;
+  FAutoFitHeight := AAutoFitHeight;
+  FExtraPaddingBottom := 4;
   FCache := TDictionary<TObject, TCachedLayout>.Create;
 end;
 
@@ -2506,8 +2515,34 @@ begin
 end;
 
 function TDeclarativeCardRenderer.GetItemHeight(AContext: TSkRenderContext; AColWidth: Single; AItem: TObject = nil): Single;
+var
+  LayoutCache: TCachedLayout;
+  Desired: TSizeF;
+  CalcH: Single;
 begin
   Result := FItemHeight;
+  // 自动化自适应高度引擎：开启 AutoFitHeight 后，基类自动完成度量、排版与缓存，彻底消除业务层样板代码
+  if FAutoFitHeight and (AItem <> nil) and (AContext <> nil) then
+  begin
+    if not FCache.TryGetValue(AItem, LayoutCache) or (LayoutCache.Node = nil) or
+       (Abs(LayoutCache.Width - AColWidth) > 0.5) or (LayoutCache.Height <= 0) then
+    begin
+      LayoutCache.Node := BuildLayout(AItem);
+      if LayoutCache.Node <> nil then
+      begin
+        Desired := LayoutCache.Node.Measure(AContext, AColWidth, 10000);
+        CalcH := Max(FItemHeight, Ceil(Desired.cy + FExtraPaddingBottom));
+        // 关键：度量后立即执行局部 Layout，确保所有子节点拥有正确的 Bounds
+        LayoutCache.Node.Layout(RectF(0, 0, AColWidth, CalcH));
+        LayoutCache.Width := AColWidth;
+        LayoutCache.Height := CalcH;
+        FCache.AddOrSetValue(AItem, LayoutCache);
+      end;
+    end;
+
+    if LayoutCache.Node <> nil then
+      Result := LayoutCache.Height;
+  end;
 end;
 
 function TDeclarativeCardRenderer.HitTestCard(AItem: TObject; const ARect: TRectF; const APoint: TPointF): Integer;
