@@ -166,6 +166,7 @@ type
     FPageSize: Integer;
     FTargetPageIndex: Integer;
     FNoMoreText: string;
+    FLoadingMoreText: string;
     FShowNoMoreFooter: Boolean;
     FOnPageFetch: TOnPageFetchEvent;
 
@@ -240,6 +241,7 @@ type
     property PageIndex: Integer read FPageIndex write FPageIndex;
     property PageSize: Integer read FPageSize write FPageSize;
     property NoMoreText: string read FNoMoreText write FNoMoreText;
+    property LoadingMoreText: string read FLoadingMoreText write FLoadingMoreText;
     property ShowNoMoreFooter: Boolean read FShowNoMoreFooter write FShowNoMoreFooter;
     property OnPageFetch: TOnPageFetchEvent read FOnPageFetch write FOnPageFetch;
     property OnRefresh: TNotifyEvent read FOnRefresh write FOnRefresh;
@@ -615,6 +617,7 @@ begin
   FPageSize := 20;
   FTargetPageIndex := 1;
   FNoMoreText := '— 已显示全部内容 —';
+  FLoadingMoreText := '正在加载更多...';
   FShowNoMoreFooter := True;
   FIsRefreshing := False;
   FEnablePullRefresh := True;
@@ -786,8 +789,11 @@ begin
     end;
   end;
 
-  // 4. 若当前有后台网络图片处于活跃下载/排队中，推进脉冲扫光重绘 (每 40ms 刷新一帧，兼顾流畅度与极致省电)
-  if TSkImageCache.HasActiveDownloads and (NowTick - FLastShimmerRedrawTime >= 40) then
+  // 4. 若当前有后台网络图片处于活跃下载/排队中，推进脉冲扫光重绘 (每 80ms 刷新一帧)
+  // 【关键防卡死红线】：若用户 500ms 内有触摸、滚轮或正在拖拽滚动，严禁重绘抢占主线程，100% 算力保障滚动！
+  if TSkImageCache.HasActiveDownloads and (not FIsMouseDown) and
+     (NowTick - FLastUserActionTime >= 500) and
+     (NowTick - FLastShimmerRedrawTime >= 80) then
   begin
     FLastShimmerRedrawTime := NowTick;
     Redraw;
@@ -854,8 +860,9 @@ begin
   if (not FIsLoading) and (not FIsRefreshing) and (not FIsLoadingMore) and FHasMore and (Assigned(FOnLoadMore) or Assigned(FOnPageFetch)) then
   begin
     TotalH := GetTotalContentHeight;
-    // 当总高度超出视口，且滚动位置距离底部小于 200px 时，平滑预拉取下一页
-    if (TotalH > Height) and ((FScrollY + Height) >= (TotalH - 200)) then
+    // 当总高度超出视口且滚动接近底部，或当内容不足一屏且有后续数据时，平滑预拉取下一页
+    if ((TotalH > Height) and ((FScrollY + Height) >= (TotalH - 200))) or
+       ((TotalH <= Height) and (FItems.Count > 0)) then
     begin
       FIsLoadingMore := True;
       FTargetPageIndex := FPageIndex + 1;
@@ -981,6 +988,10 @@ begin
   end
   else
     UpdateLayout;
+
+  // 若加载后内容仍不足以铺满视口且尚有后续分页，自动触发补充拉取
+  if ASuccess and FHasMore and (FItems.Count > 0) and (GetTotalContentHeight <= Height) then
+    CheckLoadMore;
 end;
 
 procedure TSkVirtualListView.FinishFetch(const ANewItemsCount: Integer; const ASuccess: Boolean);
@@ -1680,9 +1691,10 @@ begin
 
     for I := 0 to High(FSlots) do
     begin
-      if FSlots[I].Rect.Bottom < ViewTop then Continue;
       // 增加 300px 安全冗余缓冲，确保双列网格与混排模式下所有可视卡片 100% 完整绘制
-      if FSlots[I].Rect.Top > (ViewBottom + 300) then Break;
+      // 智能视口轻量缓冲：上方预留 80px，下方预留 100px (单帧绘制量缩减 50%)
+      if FSlots[I].Rect.Bottom < (ViewTop - 80) then Continue;
+      if FSlots[I].Rect.Top > (ViewBottom + 100) then Break;
 
       CardRect := RectF(
         FSlots[I].Rect.Left,
@@ -1702,7 +1714,8 @@ begin
       LoadingRect := RectF(0, FTotalContentHeight - FScrollY - 34, Width, FTotalContentHeight - FScrollY);
       LFont := FContext.Font(10.5, False);
       Baseline := FContext.GetCenterBaseline(LFont, LoadingRect);
-      LoadText := '正在加载更多商品...';
+      LoadText := FLoadingMoreText;
+      if LoadText = '' then LoadText := '正在加载更多...';
       TextW := LFont.MeasureText(LoadText);
       ACanvas.DrawSimpleText(LoadText, Max(0, (Width - TextW) / 2), Baseline, LFont,
         FContext.FillPaint($FF999999));

@@ -1,4 +1,4 @@
-unit SkUiDsl;
+﻿unit SkUiDsl;
 
 interface
 
@@ -232,8 +232,11 @@ type
     FBottomBarText: string;
     FBottomBarBgColor: TAlphaColor;
     FOwner: TObject;
+    FClipWidth: Integer;
+    FClipHeight: Integer;
   public
     constructor Create(const AUrl: string; const AOwner: TObject = nil); reintroduce;
+    function Clip(const AMaxW, AMaxH: Integer): TImageNode;
     function Width(const AVal: Single): TImageNode;
     function Height(const AVal: Single): TImageNode;
     function Size(const W, H: Single): TImageNode;
@@ -1646,6 +1649,15 @@ begin
   FBadgePaddingH := 5;
   FBadgeFloating := False;
   FBadgeFloatOffset := 4;
+  FClipWidth := 0;  // 默认 0：保持原始完整尺寸，绝不模糊！
+  FClipHeight := 0; // 默认 0：仅在显式调用 Clip(W, H) 时才在下载解码前指定裁剪
+end;
+
+function TImageNode.Clip(const AMaxW, AMaxH: Integer): TImageNode;
+begin
+  FClipWidth := AMaxW;
+  FClipHeight := AMaxH;
+  Result := Self;
 end;
 
 function TImageNode.Width(const AVal: Single): TImageNode;
@@ -1868,8 +1880,8 @@ var
 begin
   if (FLayoutBounds.Width <= 0) or (FLayoutBounds.Height <= 0) then Exit;
 
-  // 1. 尝试从二级缓存加载，并获取三态生命周期
-  LImg := TSkImageCache.GetImageEx(FUrl, AContext, AContext.OnNeedRedraw, LImgState);
+  // 1. 尝试从二级缓存加载，并获取三态生命周期 (按指定的 FClipWidth, FClipHeight 加载或保持原图)
+  LImg := TSkImageCache.GetImageEx(FUrl, AContext, AContext.OnNeedRedraw, LImgState, FClipWidth, FClipHeight);
 
   ACanvas.Save;
   try
