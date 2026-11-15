@@ -1,4 +1,4 @@
-﻿unit SkVirtualList.Core;
+unit SkVirtualList.Core;
 
 interface
 
@@ -144,6 +144,7 @@ type
     FActiveSnaps: TList<TSnapAnimation>;
 
     // 1. 回到顶部悬浮自绘按钮与平滑回滚微动画
+    FEnableBackToTop: Boolean;
     FBackToTopAlpha: Single;
     FIsScrollingToTop: Boolean;
     FScrollToTopStart: Single;
@@ -247,6 +248,7 @@ type
     property OnRefresh: TNotifyEvent read FOnRefresh write FOnRefresh;
     property IsRefreshing: Boolean read FIsRefreshing;
     property EnablePullRefresh: Boolean read FEnablePullRefresh write FEnablePullRefresh;
+    property EnableBackToTop: Boolean read FEnableBackToTop write FEnableBackToTop;
     property IsLoading: Boolean read FIsLoading write SetIsLoading;
     property EmptyPrompt: string read FEmptyPrompt write FEmptyPrompt;
     property EnableAutoCruise: Boolean read FEnableAutoCruise write SetEnableAutoCruise;
@@ -627,6 +629,7 @@ begin
   FActiveSnaps := TList<TSnapAnimation>.Create;
   FTotalContentHeight := 0;
 
+  FEnableBackToTop := True;
   FBackToTopAlpha := 0;
   FIsScrollingToTop := False;
   FBackToTopPressed := False;
@@ -1285,7 +1288,7 @@ begin
     FActiveSnaps.Clear;
 
     // 1. 优先拦截点击回到顶部悬浮按钮 (只要滚动超过 180px 且在按钮区域内，100% 立即响应)
-    if (FScrollY > 180) and GetBackToTopRect.Contains(PointF(X, Y)) then
+    if FEnableBackToTop and (FScrollY > 180) and GetBackToTopRect.Contains(PointF(X, Y)) then
     begin
       if CanFocus then SetFocus;
       FBackToTopPressed := True;
@@ -1329,7 +1332,7 @@ var
   ItemRenderer: ISkCardRenderer;
 begin
   inherited MouseMove(Shift, X, Y);
-  if FBackToTopPressed then
+  if FEnableBackToTop and FBackToTopPressed then
   begin
     Redraw;
     Exit;
@@ -1392,7 +1395,7 @@ begin
   if Button = TMouseButton.mbLeft then
   begin
     ReleaseCapture;
-    if FBackToTopPressed then
+    if FEnableBackToTop and FBackToTopPressed then
     begin
       FBackToTopPressed := False;
       if GetBackToTopRect.Contains(PointF(X, Y)) then
@@ -1750,7 +1753,7 @@ begin
     end;
 
     // 7. 绘制回到顶部悬浮自绘按钮 (超过 180px 显示，回到顶部时瞬间隐去，绝不残留)
-    if (not FIsScrollingToTop) and (FScrollY > 180) then
+    if FEnableBackToTop and (not FIsScrollingToTop) and (FScrollY > 180) then
       FBackToTopAlpha := 1.0
     else
       FBackToTopAlpha := 0.0;

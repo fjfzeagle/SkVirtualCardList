@@ -1,4 +1,4 @@
-﻿unit SkUiDsl;
+unit SkUiDsl;
 
 interface
 
@@ -83,6 +83,7 @@ type
     function AlignEnd: THStack;
     function AlignStretch: THStack;
     function Between: THStack;
+    function Child(const ANode: IUiNode): THStack;
     function Children(const AList: array of IUiNode): THStack;
     function Flex(const AVal: Single): THStack;
     function OnClick(const AZoneID: Integer): THStack;
@@ -186,6 +187,7 @@ type
     FStrikethrough: Boolean;
     FMaxLines: Integer;
     FWrap: Boolean;
+    FCenter: Boolean;
   public
     constructor Create(const AText: string); reintroduce;
     function Size(const AVal: Single): TTextNode;
@@ -194,6 +196,7 @@ type
     function Strikethrough(const AVal: Boolean = True): TTextNode;
     function MaxLines(const AVal: Integer): TTextNode;
     function Wrap(const AVal: Boolean = True): TTextNode;
+    function Center(const AVal: Boolean = True): TTextNode;
     function Flex(const AVal: Single): TTextNode;
     function AsTitle: TTextNode;
     function AsPrice: TTextNode;
@@ -392,6 +395,7 @@ type
     FSpanCount: Integer;
     FItemHeight: Single;
     FAutoFitHeight: Boolean;
+    FEnableCardPressFeedback: Boolean;
     FExtraPaddingBottom: Single;
     FCache: TDictionary<TObject, TCachedLayout>;
   public
@@ -408,6 +412,7 @@ type
     function HitTestCard(AItem: TObject; const ARect: TRectF; const APoint: TPointF): Integer; virtual;
 
     property AutoFitHeight: Boolean read FAutoFitHeight write FAutoFitHeight;
+    property EnableCardPressFeedback: Boolean read FEnableCardPressFeedback write FEnableCardPressFeedback;
     property ExtraPaddingBottom: Single read FExtraPaddingBottom write FExtraPaddingBottom;
 
     function CanSwipeImage(AItem: TObject; AZoneID: Integer; out AWidth: Single): Boolean; virtual;
@@ -706,6 +711,13 @@ end;
 function THStack.Between: THStack;
 begin
   FJustify := juBetween;
+  Result := Self;
+end;
+
+function THStack.Child(const ANode: IUiNode): THStack;
+begin
+  if ANode <> nil then
+    FChildren.Add(ANode);
   Result := Self;
 end;
 
@@ -1410,6 +1422,7 @@ begin
   FStrikethrough := False;
   FMaxLines := 0; // 0 表示不限行数；不换行时按单行省略
   FWrap := False;
+  FCenter := False;
 end;
 
 function SplitTextLines(const AText: string; const AFont: ISkFont; const AMaxWidth: Single): TArray<string>;
@@ -1540,6 +1553,12 @@ begin
   Result := Self;
 end;
 
+function TTextNode.Center(const AVal: Boolean): TTextNode;
+begin
+  FCenter := AVal;
+  Result := Self;
+end;
+
 function TTextNode.Flex(const AVal: Single): TTextNode;
 begin
   FFlex := AVal;
@@ -1574,7 +1593,7 @@ procedure TTextNode.Draw(const ACanvas: ISkCanvas; AContext: TSkRenderContext);
 var
   LFont: ISkFont;
   LPaint: ISkPaint;
-  BaselineY, LineH, CurY: Single;
+  BaselineY, LineH, CurX, CurY: Single;
   Lines: TArray<string>;
   I, LineCount: Integer;
   M: TSkFontMetrics;
@@ -1590,15 +1609,20 @@ begin
   if not FWrap then
   begin
     BaselineY := AContext.GetCenterBaseline(LFont, FLayoutBounds);
-    AContext.DrawEllipsisText(ACanvas, FText, FLayoutBounds.Left, BaselineY,
+    TextW := LFont.MeasureText(FText);
+    if FCenter then
+      CurX := FLayoutBounds.Left + Max(0, (FLayoutBounds.Width - TextW) * 0.5)
+    else
+      CurX := FLayoutBounds.Left;
+
+    AContext.DrawEllipsisText(ACanvas, FText, CurX, BaselineY,
       FLayoutBounds.Width, FFontSize, FColor, FBold);
 
     if FStrikethrough and (FLayoutBounds.Width > 0) then
     begin
-      TextW := Min(LFont.MeasureText(FText), FLayoutBounds.Width);
       StrikeY := BaselineY + (M.Ascent * 0.35);
-      ACanvas.DrawLine(PointF(FLayoutBounds.Left, StrikeY),
-        PointF(FLayoutBounds.Left + TextW, StrikeY), AContext.StrokePaint(FColor, 1.0));
+      ACanvas.DrawLine(PointF(CurX, StrikeY),
+        PointF(CurX + Min(TextW, FLayoutBounds.Width), StrikeY), AContext.StrokePaint(FColor, 1.0));
     end;
   end
   else
@@ -1611,11 +1635,19 @@ begin
     for I := 0 to LineCount - 1 do
     begin
       if (I > 0) and (CurY + M.Descent > FLayoutBounds.Bottom + 6) then Break;
+      if FCenter then
+      begin
+        TextW := LFont.MeasureText(Lines[I]);
+        CurX := FLayoutBounds.Left + Max(0, (FLayoutBounds.Width - TextW) * 0.5);
+      end
+      else
+        CurX := FLayoutBounds.Left;
+
       if (I = LineCount - 1) and (LineCount < Length(Lines)) then
-        AContext.DrawEllipsisText(ACanvas, Lines[I] + '...', FLayoutBounds.Left, CurY,
+        AContext.DrawEllipsisText(ACanvas, Lines[I] + '...', CurX, CurY,
           FLayoutBounds.Width, FFontSize, FColor, FBold)
       else
-        ACanvas.DrawSimpleText(Lines[I], FLayoutBounds.Left, CurY, LFont, LPaint);
+        ACanvas.DrawSimpleText(Lines[I], CurX, CurY, LFont, LPaint);
       CurY := CurY + LineH;
     end;
   end;
@@ -2500,6 +2532,7 @@ begin
   FSpanCount := Max(1, ASpanCount);
   FItemHeight := AItemHeight;
   FAutoFitHeight := AAutoFitHeight;
+  FEnableCardPressFeedback := True;
   FExtraPaddingBottom := 4;
   FCache := TDictionary<TObject, TCachedLayout>.Create;
 end;
@@ -2615,7 +2648,7 @@ begin
         ACanvas.DrawRoundRect(TSkRoundRect.Create(ZoneBounds, ZoneRadius, ZoneRadius),
           AContext.FillPaint($26000000));
       end
-      else
+      else if FEnableCardPressFeedback then
       begin
         // 整张卡片主体按下：覆盖 4% 浅灰阴影
         ACanvas.DrawRoundRect(TSkRoundRect.Create(RectF(0, 0, W, H), 8, 8),
