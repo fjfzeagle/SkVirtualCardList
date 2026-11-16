@@ -1,4 +1,4 @@
-unit SkUiDsl;
+﻿unit SkUiDsl;
 
 interface
 
@@ -20,6 +20,9 @@ const
   FONT_SIZE_CAPTION      = 10.0; // 辅助说明 / 销量 / 货币符号 '¥'
   FONT_SIZE_BADGE        = 9.5;  // 微型胶囊标签 / 极小徽章
   FONT_SIZE_TINY         = 8.5;  // 极小标签 / 紧凑横幅
+
+  // 专属组件热区 Zone ID 标识
+  ZONE_FAVORITE_HEART    = 1001; // 卡片右上角红心收藏图标专属 Zone ID (点击触发取消收藏确认)
 
 type
   TUiAlignment = (alLeading, alCenter, alTrailing, alStretch);
@@ -237,6 +240,7 @@ type
     FOwner: TObject;
     FClipWidth: Integer;
     FClipHeight: Integer;
+    FFavoriteHeart: Boolean;
   public
     constructor Create(const AUrl: string; const AOwner: TObject = nil); reintroduce;
     function Clip(const AMaxW, AMaxH: Integer): TImageNode;
@@ -269,11 +273,13 @@ type
     function BadgeTextColor(const AColor: TAlphaColor): TImageNode;
     function BadgeFloating(const AIsFloating: Boolean = True; const AOffset: Single = 4): TImageNode;
     function BottomBar(const AText: string; const ABgColor: TAlphaColor = $B0202022): TImageNode;
+    function FavoriteHeart(const AVal: Boolean = True): TImageNode;
     function Flex(const AVal: Single): TImageNode;
     function OnClick(const AZoneID: Integer): TImageNode;
 
     function Measure(AContext: TSkRenderContext; AMaxWidth, AMaxHeight: Single): TSizeF; override;
     procedure Draw(const ACanvas: ISkCanvas; AContext: TSkRenderContext); override;
+    function HitTest(const APoint: TPointF): Integer; override;
   end;
 
   // 轮播图节点 (Carousel)
@@ -822,7 +828,7 @@ begin
       AvailW := AvailW - Child.GetDesiredSize.cx;
   end;
 
-  if FJustify = juBetween then
+  if (FJustify = juBetween) and (TotalFlex = 0) then
   begin
     if FChildren.Count > 1 then
       BetweenGap := Max(0, AvailW) / (FChildren.Count - 1)
@@ -1683,6 +1689,13 @@ begin
   FBadgeFloatOffset := 4;
   FClipWidth := 0;  // 默认 0：保持原始完整尺寸，绝不模糊！
   FClipHeight := 0; // 默认 0：仅在显式调用 Clip(W, H) 时才在下载解码前指定裁剪
+  FFavoriteHeart := False;
+end;
+
+function TImageNode.FavoriteHeart(const AVal: Boolean): TImageNode;
+begin
+  FFavoriteHeart := AVal;
+  Result := Self;
 end;
 
 function TImageNode.Clip(const AMaxW, AMaxH: Integer): TImageNode;
@@ -1908,6 +1921,8 @@ var
   Baseline, TextW, TextX: Single;
   TagW, TagH: Single;
   TagRect, BarRect, SrcRect: TRectF;
+  HeartCenter: TPointF;
+  HeartBounds: TRectF;
   SrcW, SrcH, DstW, DstH, Scale, CropW, CropH: Single;
 begin
   if (FLayoutBounds.Width <= 0) or (FLayoutBounds.Height <= 0) then Exit;
@@ -2007,9 +2022,35 @@ begin
       ACanvas.DrawSimpleText(FBottomBarText, TextX, Baseline, LFont,
         AContext.FillPaint(TAlphaColors.White));
     end;
+
+    // 7. 右上角白底红心收藏图标 (复刻 favorite.html .fav-heart)
+    if FFavoriteHeart then
+    begin
+      HeartCenter := PointF(FLayoutBounds.Right - 18, FLayoutBounds.Top + 18);
+      ACanvas.DrawCircle(HeartCenter, 11, AContext.FillPaint($F0FFFFFF));
+      ACanvas.DrawCircle(HeartCenter, 11, AContext.StrokePaint($18000000, 0.6));
+      HeartBounds := RectF(HeartCenter.X - 5.5, HeartCenter.Y - 5.5, HeartCenter.X + 5.5, HeartCenter.Y + 5.5);
+      AContext.DrawSvgPath(ACanvas,
+        'M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z',
+        HeartBounds, $FFE6432E);
+    end;
   finally
     ACanvas.Restore;
   end;
+end;
+
+function TImageNode.HitTest(const APoint: TPointF): Integer;
+var
+  HeartTouchRect: TRectF;
+begin
+  if FFavoriteHeart then
+  begin
+    // 门头图右上角 38x38 舒适触控响应区 (中心位于 Right - 18, Top + 18)
+    HeartTouchRect := RectF(FLayoutBounds.Right - 38, FLayoutBounds.Top, FLayoutBounds.Right, FLayoutBounds.Top + 38);
+    if HeartTouchRect.Contains(APoint) then
+      Exit(ZONE_FAVORITE_HEART);
+  end;
+  Result := inherited HitTest(APoint);
 end;
 
 { TCarouselNode }

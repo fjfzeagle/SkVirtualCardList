@@ -1,4 +1,4 @@
-unit SkVirtualList.Core;
+﻿unit SkVirtualList.Core;
 
 interface
 
@@ -217,6 +217,7 @@ type
     procedure RegisterRenderer(const AItemClass: TClass; const ARenderer: ISkCardRenderer);
     function GetRendererForItem(AItem: TObject): ISkCardRenderer;
     procedure MouseWheel(Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean); override;
+    procedure EndUpdate; override;
     procedure UpdateLayout;
     // 局部更新与增量排版核心接口 (Partial Refresh)
     procedure NotifyItemChanged(const AIndex: Integer; const AHeightChanged: Boolean = False); overload;
@@ -1088,6 +1089,16 @@ begin
   FTotalContentHeight := Max(FColBottomY[0], FColBottomY[1]);
 end;
 
+procedure TSkVirtualListView.EndUpdate;
+begin
+  inherited EndUpdate;
+  if not IsUpdating then
+  begin
+    UpdateLayout;
+    Redraw;
+  end;
+end;
+
 procedure TSkVirtualListView.UpdateLayout;
 var
   TotalCols, C: Integer;
@@ -1234,7 +1245,7 @@ end;
 
 procedure TSkVirtualListView.InternalHitTest(const AScreenPt: TPointF; out AHitIdx, AHitZoneID: Integer);
 var
-  I: Integer;
+  I, MaxIdx: Integer;
   AbsPt: TPointF;
   CardRect: TRectF;
 begin
@@ -1243,8 +1254,9 @@ begin
   if (Length(FSlots) = 0) or (FItems.Count = 0) then Exit;
 
   AbsPt := PointF(AScreenPt.X, AScreenPt.Y + FScrollY);
+  MaxIdx := Min(High(FSlots), FItems.Count - 1);
 
-  for I := 0 to High(FSlots) do
+  for I := 0 to MaxIdx do
   begin
     if FSlots[I].Rect.Bottom < FScrollY then Continue;
     // 增加 300px 安全冗余缓冲，防止双列不等高瀑布流中某列项因微小交错而被提前 Break 误杀
@@ -1259,7 +1271,7 @@ begin
         FSlots[I].Rect.Right,
         FSlots[I].Rect.Bottom - FScrollY
       );
-      if FSlots[I].Renderer <> nil then
+      if (I < FItems.Count) and (FSlots[I].Renderer <> nil) then
         AHitZoneID := FSlots[I].Renderer.HitTestCard(FItems[I], CardRect, AScreenPt)
       else
         AHitZoneID := 0;
@@ -1625,8 +1637,8 @@ procedure TSkVirtualListView.MouseWheel(Shift: TShiftState; WheelDelta: Integer;
 begin
   inherited MouseWheel(Shift, WheelDelta, Handled);
   FLastUserActionTime := TThread.GetTickCount64;
-  // 接入 FAniCalculations 惯性物理模型，实现带平滑阻尼缓动的现代滚轮滚动
-  FAniCalculations.MouseWheel(0, -WheelDelta * 0.6);
+  // 接入 FAniCalculations 惯性物理模型，实现带平滑阻尼缓动的现代滚轮滚动 (加速为 1.5x，跟手顺滑)
+  FAniCalculations.MouseWheel(0, -WheelDelta * 1.5);
   Handled := True;
 end;
 
@@ -1689,10 +1701,13 @@ begin
     end;
 
     // 5. 遍历 FSlots 槽位进行快速视口裁剪与卡片渲染 (稳定绝对物理锚定，零抖动、零跳跃)
+    if Length(FSlots) <> FItems.Count then
+      UpdateLayout;
+
     ViewTop := FScrollY;
     ViewBottom := FScrollY + Height;
 
-    for I := 0 to High(FSlots) do
+    for I := 0 to Min(High(FSlots), FItems.Count - 1) do
     begin
       // 增加 300px 安全冗余缓冲，确保双列网格与混排模式下所有可视卡片 100% 完整绘制
       // 智能视口轻量缓冲：上方预留 80px，下方预留 100px (单帧绘制量缩减 50%)
@@ -1706,7 +1721,7 @@ begin
         FSlots[I].Rect.Bottom - FScrollY
       );
 
-      if FSlots[I].Renderer <> nil then
+      if (I < FItems.Count) and (FSlots[I].Renderer <> nil) then
         FSlots[I].Renderer.DrawCard(ACanvas, FContext, FItems[I], CardRect,
           (FPressedIndex = I), FPressedZoneID);
     end;

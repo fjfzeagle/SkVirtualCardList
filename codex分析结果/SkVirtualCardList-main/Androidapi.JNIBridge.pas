@@ -1267,9 +1267,9 @@ begin
     LUTF8StrMethod := UTF8String(DefaultJConstructor)
   else
   begin
-    // 由于SDK其中的初始化函数使用了init，而在delphi中，这是创建类的默认方法
-    // 所以这里将JNI里的init变为Ginit,然后而实际调用时再转换回init
-    // 202505  谭钦 修改  仅用于本项目
+    // 鐢变簬SDK鍏朵腑鐨勫垵濮嬪寲鍑芥暟浣跨敤浜唅nit锛岃�屽湪delphi涓紝杩欐槸鍒涘缓绫荤殑榛樿鏂规硶
+    // 鎵�浠ヨ繖閲屽皢JNI閲岀殑init鍙樹负Ginit,鐒跺悗鑰屽疄闄呰皟鐢ㄦ椂鍐嶈浆鎹㈠洖init
+    // 202505  璋挦 淇敼  浠呯敤浜庢湰椤圭洰
     if AMethod = 'Ginit' then
       //LUTF8StrMethod := UTF8String('init')
       LUTF8StrMethod := 'init'
