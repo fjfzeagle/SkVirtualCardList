@@ -1,4 +1,4 @@
-﻿<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
     <PropertyGroup>
         <ProjectGuid>{93ACF3D5-E671-4931-B27D-EEC2D96B1E20}</ProjectGuid>
         <ProjectVersion>20.2</ProjectVersion>
@@ -308,6 +308,7 @@
             <MainSource>MainSource</MainSource>
         </DelphiCompile>
         <DCCReference Include="SkImageCache.pas"/>
+        <DCCReference Include="SkZones.pas"/>
         <DCCReference Include="SkVirtualList.Core.pas"/>
         <DCCReference Include="SkUiDsl.pas"/>
         <DCCReference Include="SkCardRenderers.Biz.pas"/>

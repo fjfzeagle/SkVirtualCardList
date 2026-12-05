@@ -5,6 +5,7 @@ uses
   FMX.Forms,
   FMX.Skia,
   SkImageCache in 'SkImageCache.pas',
+  SkZones in 'SkZones.pas',
   SkVirtualList.Core in 'SkVirtualList.Core.pas',
   SkUiDsl in 'SkUiDsl.pas',
   SkCardRenderers.Biz in 'SkCardRenderers.Biz.pas',

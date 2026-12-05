@@ -4,8 +4,9 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Generics.Collections,
-  System.Threading, System.Net.HttpClient, System.IOUtils, System.Hash,
-  System.SyncObjs, System.Skia, System.Types, System.Math;
+  System.Generics.Defaults, System.Threading, System.Net.HttpClient,
+  System.IOUtils, System.Hash, System.SyncObjs, System.Skia,
+  System.Types, System.Math;
 
 type
   TImageLoadedProc = TProc;
@@ -18,23 +19,48 @@ type
     isFailed    // 下载失败 / 离线 / 最终失败 (永久兜底，不再触发下载)
   );
 
-  // 具备 LRU 淘汰、本地磁盘持久化、请求合并、并发限流与生命周期安全的图片缓存管理器
+  // 具备字节预算 LRU 淘汰、L2 磁盘容量管控、锁外下采样与安全 Token 订阅的图片缓存管理器
   TSkImageCache = class
   public const
-    MAX_LRU_CAPACITY = 80;        // 内存最多驻留 80 张图片
-    MAX_CONCURRENT_DOWNLOADS = 4; // 最大同时进行的网络下载数
+    DEFAULT_MEMORY_BUDGET_BYTES = UInt64(64) * 1024 * 1024;  // L1 默认内存预算 64MB
+    DEFAULT_DISK_BUDGET_BYTES   = UInt64(200) * 1024 * 1024; // L2 默认磁盘预算 200MB
+    MAX_CONCURRENT_DOWNLOADS    = 4;                         // 最大同时进行的网络下载数
+    ANONYMOUS_SUBSCRIBER_TOKEN  = UInt64(0);                 // 匿名订阅统一去重令牌
   private
     type
+      TCacheEntry = record
+        Image: ISkImage;
+        ByteSize: UInt64;
+      end;
+
       TCallbackInfo = record
-        Owner: TObject;
+        Token: UInt64;
         Proc: TImageLoadedProc;
-        OwnerVersion: UInt64;
-        MaxWidth: Integer;  // 期望裁剪的最大宽度 (0 表示原图无损)
-        MaxHeight: Integer; // 期望裁剪的最大高度 (0 表示原图无损)
+        MaxWidth: Integer;  // 期望裁剪的最大宽度 (<= 0 表示保持原图)
+        MaxHeight: Integer; // 期望裁剪的最大高度 (<= 0 表示保持原图)
+      end;
+
+      TDimSpec = record
+        Width: Integer;
+        Height: Integer;
+      end;
+
+      TScaledResult = record
+        Key: string;
+        Image: ISkImage;
+      end;
+
+      TDiskFileMeta = record
+        Path: string;
+        Size: Int64;
+        LastWriteUtc: TDateTime;
       end;
   private
-    class var FCache: TDictionary<string, ISkImage>;
+    class var FCache: TDictionary<string, TCacheEntry>;
     class var FLruOrder: TList<string>;
+    class var FCurrentMemoryBytes: UInt64;
+    class var FMemoryBudgetBytes: UInt64;
+    class var FDiskBudgetBytes: UInt64;
     class var FPendingCallbacks: TDictionary<string, TList<TCallbackInfo>>;
     class var FWaitingQueue: TList<string>;
     class var FActiveDownloads: Integer;
@@ -43,44 +69,68 @@ type
     class var FDisableNotifications: TProc;
     class var FLock: TObject;
     class var FDiskCacheDir: string;
-    class var FOwnerVersions: TDictionary<TObject, UInt64>;
+    class var FDiskWritesSinceCleanup: Integer;
+    class var FDiskCleanupRunning: Boolean;
 
-    // 失败追踪与永久熔断黑名单：
-    // FFailedUrls: 记录重试次数 (初次失败记录为 1 次)
-    // FPermanentFailedUrls: 最终失败黑名单 (初次 404/403 或重试 1 次仍失败后进入，后续绝不再次触发下载)
+    // 订阅令牌管理：消除对象指针复用漏洞与字典泄漏
+    class var FNextSubscriberToken: UInt64;
+    class var FActiveTokens: TDictionary<UInt64, Byte>;
+    class var FOwnerTokens: TDictionary<TObject, UInt64>;
+
+    // 失败追踪与永久熔断黑名单
     class var FFailedUrls: TDictionary<string, Integer>;
     class var FPermanentFailedUrls: TDictionary<string, Byte>;
 
     class constructor Create;
     class destructor Destroy;
+    class function EstimateImageBytes(const AImage: ISkImage): UInt64;
     class function GetCacheKey(const AUrl: string; const AMaxWidth: Integer = 0; const AMaxHeight: Integer = 0): string;
     class procedure TouchLRU(const AKey: string);
     class procedure PutImage(const AKey: string; const AImage: ISkImage);
     class function GetDiskCacheFilePath(const AUrl: string): string;
+    class procedure ScheduleDiskCleanup(const AForce: Boolean = False);
     class procedure DispatchNextDownload;
     class procedure InternalDownloadUrl(const AUrl: string; const AIsRetry: Boolean = False);
     class procedure NotifyLoaded(const AUrl: string);
     class function DownsampleImage(const AImage: ISkImage; const AMaxWidth: Integer = 0; const AMaxHeight: Integer = 0): ISkImage;
+    class function ResolveOwnerTokenLocked(const AOwner: TObject): UInt64;
+    class function InternalGetImageEx(const AUrl: string; const AOwner: TObject; const AExplicitToken: UInt64;
+      const AUseExplicitToken: Boolean; const AOnLoaded: TImageLoadedProc; out AState: TSkImageState;
+      const AMaxWidth, AMaxHeight: Integer): ISkImage;
   public
-    // 获取图片并返回当前生命周期状态 (isNone / isLoading / isSuccess / isFailed)
-    // AMaxWidth, AMaxHeight: 指定在下载前/解码时的裁剪尺寸；默认为 0 则保持原始高清无损图
+    // 订阅令牌生命周期（推荐用于持久上下文，避免 AOwner 指针复用与匿名无法去重）
+    class function AcquireSubscriberToken: UInt64;
+    class procedure ReleaseSubscriberToken(const AToken: UInt64);
+
+    // 基于 Token 的图片获取接口
+    class function GetImageByTokenEx(const AUrl: string; const AToken: UInt64;
+      const AOnLoaded: TImageLoadedProc; out AState: TSkImageState;
+      const AMaxWidth: Integer = 0; const AMaxHeight: Integer = 0): ISkImage;
+    class function GetImageByToken(const AUrl: string; const AToken: UInt64;
+      const AOnLoaded: TImageLoadedProc;
+      const AMaxWidth: Integer = 0; const AMaxHeight: Integer = 0): ISkImage;
+
+    // 兼容基于 AOwner 对象的图片获取接口
     class function GetImageEx(const AUrl: string; const AOwner: TObject;
       const AOnLoaded: TImageLoadedProc; out AState: TSkImageState;
       const AMaxWidth: Integer = 0; const AMaxHeight: Integer = 0): ISkImage;
-    // 获取图片：若命中内存直接返回；未命中则异步拉取并通知 AOnLoaded
     class function GetImage(const AUrl: string; const AOwner: TObject;
       const AOnLoaded: TImageLoadedProc;
       const AMaxWidth: Integer = 0; const AMaxHeight: Integer = 0): ISkImage;
+
     // 重试下载指定的 URL（清除失败熔断标记与本地脏文件）
     class procedure RetryUrl(const AUrl: string);
-    // 查询当前是否有正在进行的网络下载或排队任务（用于驱动占位脉冲动效）
+    // 查询当前是否有正在进行的网络下载或排队任务
     class function HasActiveDownloads: Boolean;
-    // 当组件销毁时调用，安全清理待触发的回调，防止访问已释放的内存
+    // 注销旧 AOwner 关联的所有待触发回调与内部令牌
     class procedure Unsubscribe(const AOwner: TObject);
     // 清空内存缓存与失败状态
     class procedure ClearMemoryCache;
-    // 获取当前内存缓存数量
+    // 获取当前内存缓存数量与估算字节占用
     class function MemoryCount: Integer;
+    class function MemoryBytes: UInt64;
+    class procedure SetMemoryBudgetBytes(const ABytes: UInt64);
+    class procedure SetDiskBudgetBytes(const ABytes: UInt64);
   end;
 
 implementation
@@ -100,19 +150,31 @@ begin
   begin
     NotificationsValid := False;
   end;
-  FCache := TDictionary<string, ISkImage>.Create;
+
+  FCache := TDictionary<string, TCacheEntry>.Create;
   FLruOrder := TList<string>.Create;
+  FCurrentMemoryBytes := 0;
+  FMemoryBudgetBytes := DEFAULT_MEMORY_BUDGET_BYTES;
+  FDiskBudgetBytes := DEFAULT_DISK_BUDGET_BYTES;
   FPendingCallbacks := TDictionary<string, TList<TCallbackInfo>>.Create;
   FWaitingQueue := TList<string>.Create;
   FActiveDownloads := 0;
+  FShuttingDown := False;
   FLock := TObject.Create;
-  FOwnerVersions := TDictionary<TObject, UInt64>.Create;
+  FNextSubscriberToken := 1;
+  FActiveTokens := TDictionary<UInt64, Byte>.Create;
+  FActiveTokens.Add(ANONYMOUS_SUBSCRIBER_TOKEN, 1);
+  FOwnerTokens := TDictionary<TObject, UInt64>.Create;
   FFailedUrls := TDictionary<string, Integer>.Create;
   FPermanentFailedUrls := TDictionary<string, Byte>.Create;
+  FDiskWritesSinceCleanup := 0;
+  FDiskCleanupRunning := False;
 
   FDiskCacheDir := TPath.Combine(TPath.GetCachePath, 'SkiaImgCache');
   if not TDirectory.Exists(FDiskCacheDir) then
     ForceDirectories(FDiskCacheDir);
+
+  ScheduleDiskCleanup(True);
 end;
 
 class destructor TSkImageCache.Destroy;
@@ -124,21 +186,29 @@ begin
   try
     FShuttingDown := True;
     FWaitingQueue.Clear;
-    while FActiveDownloads > 0 do
+    while (FActiveDownloads > 0) or FDiskCleanupRunning do
       TMonitor.Wait(FLock, 100);
   finally
     TMonitor.Exit(FLock);
   end;
+
   for List in FPendingCallbacks.Values do
     List.Free;
   FPendingCallbacks.Free;
   FWaitingQueue.Free;
   FCache.Free;
   FLruOrder.Free;
-  FOwnerVersions.Free;
+  FActiveTokens.Free;
+  FOwnerTokens.Free;
   FFailedUrls.Free;
   FPermanentFailedUrls.Free;
   FLock.Free;
+end;
+
+class function TSkImageCache.EstimateImageBytes(const AImage: ISkImage): UInt64;
+begin
+  if AImage = nil then Exit(0);
+  Result := UInt64(Max(1, AImage.Width)) * UInt64(Max(1, AImage.Height)) * 4;
 end;
 
 class function TSkImageCache.GetDiskCacheFilePath(const AUrl: string): string;
@@ -166,23 +236,187 @@ end;
 class procedure TSkImageCache.PutImage(const AKey: string; const AImage: ISkImage);
 var
   OldestKey: string;
+  OldEntry, NewEntry: TCacheEntry;
 begin
   if AImage = nil then Exit;
 
-  while FCache.Count >= MAX_LRU_CAPACITY do
+  NewEntry.Image := AImage;
+  NewEntry.ByteSize := EstimateImageBytes(AImage);
+
+  // 若该 Key 已存在，先扣减旧条目字节数
+  if FCache.TryGetValue(AKey, OldEntry) then
   begin
-    if FLruOrder.Count > 0 then
-    begin
-      OldestKey := FLruOrder[0];
-      FLruOrder.Delete(0);
-      FCache.Remove(OldestKey);
-    end
+    if FCurrentMemoryBytes >= OldEntry.ByteSize then
+      Dec(FCurrentMemoryBytes, OldEntry.ByteSize)
     else
-      Break;
+      FCurrentMemoryBytes := 0;
   end;
 
-  FCache.AddOrSetValue(AKey, AImage);
+  // 按字节预算淘汰最久未使用的条目
+  while (FCurrentMemoryBytes + NewEntry.ByteSize > FMemoryBudgetBytes) and (FLruOrder.Count > 0) do
+  begin
+    OldestKey := FLruOrder[0];
+    FLruOrder.Delete(0);
+    if OldestKey = AKey then Continue;
+    if FCache.TryGetValue(OldestKey, OldEntry) then
+    begin
+      if FCurrentMemoryBytes >= OldEntry.ByteSize then
+        Dec(FCurrentMemoryBytes, OldEntry.ByteSize)
+      else
+        FCurrentMemoryBytes := 0;
+      FCache.Remove(OldestKey);
+    end;
+  end;
+
+  FCache.AddOrSetValue(AKey, NewEntry);
+  Inc(FCurrentMemoryBytes, NewEntry.ByteSize);
   TouchLRU(AKey);
+end;
+
+class procedure TSkImageCache.ScheduleDiskCleanup(const AForce: Boolean);
+var
+  BudgetBytes: UInt64;
+  CacheDir: string;
+begin
+  if FShuttingDown then Exit;
+
+  TMonitor.Enter(FLock);
+  try
+    if FShuttingDown or FDiskCleanupRunning then Exit;
+    if not AForce then
+    begin
+      Inc(FDiskWritesSinceCleanup);
+      if FDiskWritesSinceCleanup < 20 then Exit;
+    end;
+    FDiskWritesSinceCleanup := 0;
+    FDiskCleanupRunning := True;
+    BudgetBytes := FDiskBudgetBytes;
+    CacheDir := FDiskCacheDir;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+
+  TTask.Run(procedure
+  var
+    SR: TSearchRec;
+    MetaList: TList<TDiskFileMeta>;
+    Meta: TDiskFileMeta;
+    TotalBytes, TargetBytes: Int64;
+    I: Integer;
+  begin
+    try
+      if TDirectory.Exists(CacheDir) then
+      begin
+        MetaList := TList<TDiskFileMeta>.Create;
+        try
+          TotalBytes := 0;
+          if FindFirst(TPath.Combine(CacheDir, '*.cache'), faAnyFile, SR) = 0 then
+          begin
+            try
+              repeat
+                if FShuttingDown then Break;
+                if (SR.Attr and faDirectory) = 0 then
+                begin
+                  Meta.Path := TPath.Combine(CacheDir, SR.Name);
+                  Meta.Size := SR.Size;
+                  Meta.LastWriteUtc := SR.TimeStamp;
+                  MetaList.Add(Meta);
+                  Inc(TotalBytes, Meta.Size);
+                end;
+              until FindNext(SR) <> 0;
+            finally
+              FindClose(SR);
+            end;
+          end;
+
+          if (not FShuttingDown) and (UInt64(TotalBytes) > BudgetBytes) then
+          begin
+            // 留出 15% 滞回空间，避免频繁触发磁盘清理
+            TargetBytes := Round(BudgetBytes * 0.85);
+            MetaList.Sort(TComparer<TDiskFileMeta>.Construct(
+              function(const A, B: TDiskFileMeta): Integer
+              begin
+                if A.LastWriteUtc < B.LastWriteUtc then Result := -1
+                else if A.LastWriteUtc > B.LastWriteUtc then Result := 1
+                else Result := 0;
+              end));
+
+            for I := 0 to MetaList.Count - 1 do
+            begin
+              if FShuttingDown or (TotalBytes <= TargetBytes) then Break;
+              try
+                TFile.Delete(MetaList[I].Path);
+                Dec(TotalBytes, MetaList[I].Size);
+              except
+              end;
+            end;
+          end;
+        finally
+          MetaList.Free;
+        end;
+      end;
+    finally
+      TMonitor.Enter(FLock);
+      try
+        FDiskCleanupRunning := False;
+        TMonitor.PulseAll(FLock);
+      finally
+        TMonitor.Exit(FLock);
+      end;
+    end;
+  end);
+end;
+
+class function TSkImageCache.AcquireSubscriberToken: UInt64;
+begin
+  if FShuttingDown then Exit(ANONYMOUS_SUBSCRIBER_TOKEN);
+  TMonitor.Enter(FLock);
+  try
+    Result := FNextSubscriberToken;
+    Inc(FNextSubscriberToken);
+    FActiveTokens.AddOrSetValue(Result, 1);
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class procedure TSkImageCache.ReleaseSubscriberToken(const AToken: UInt64);
+var
+  Url: string;
+  CbList: TList<TCallbackInfo>;
+  I: Integer;
+begin
+  if (AToken = ANONYMOUS_SUBSCRIBER_TOKEN) or FShuttingDown then Exit;
+
+  TMonitor.Enter(FLock);
+  try
+    FActiveTokens.Remove(AToken);
+    for Url in FPendingCallbacks.Keys do
+    begin
+      CbList := FPendingCallbacks[Url];
+      for I := CbList.Count - 1 downto 0 do
+      begin
+        if CbList[I].Token = AToken then
+          CbList.Delete(I);
+      end;
+    end;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class function TSkImageCache.ResolveOwnerTokenLocked(const AOwner: TObject): UInt64;
+begin
+  if AOwner = nil then
+    Exit(ANONYMOUS_SUBSCRIBER_TOKEN);
+
+  if not FOwnerTokens.TryGetValue(AOwner, Result) then
+  begin
+    Result := FNextSubscriberToken;
+    Inc(FNextSubscriberToken);
+    FOwnerTokens.Add(AOwner, Result);
+    FActiveTokens.AddOrSetValue(Result, 1);
+  end;
 end;
 
 class function TSkImageCache.MemoryCount: Integer;
@@ -196,6 +430,56 @@ begin
   end;
 end;
 
+class function TSkImageCache.MemoryBytes: UInt64;
+begin
+  if FShuttingDown then Exit(0);
+  TMonitor.Enter(FLock);
+  try
+    Result := FCurrentMemoryBytes;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class procedure TSkImageCache.SetMemoryBudgetBytes(const ABytes: UInt64);
+var
+  OldestKey: string;
+  OldEntry: TCacheEntry;
+begin
+  if FShuttingDown then Exit;
+  TMonitor.Enter(FLock);
+  try
+    FMemoryBudgetBytes := Max(UInt64(1024), ABytes);
+    while (FCurrentMemoryBytes > FMemoryBudgetBytes) and (FLruOrder.Count > 0) do
+    begin
+      OldestKey := FLruOrder[0];
+      FLruOrder.Delete(0);
+      if FCache.TryGetValue(OldestKey, OldEntry) then
+      begin
+        if FCurrentMemoryBytes >= OldEntry.ByteSize then
+          Dec(FCurrentMemoryBytes, OldEntry.ByteSize)
+        else
+          FCurrentMemoryBytes := 0;
+        FCache.Remove(OldestKey);
+      end;
+    end;
+  finally
+    TMonitor.Exit(FLock);
+  end;
+end;
+
+class procedure TSkImageCache.SetDiskBudgetBytes(const ABytes: UInt64);
+begin
+  if FShuttingDown then Exit;
+  TMonitor.Enter(FLock);
+  try
+    FDiskBudgetBytes := Max(UInt64(64 * 1024), ABytes);
+  finally
+    TMonitor.Exit(FLock);
+  end;
+  ScheduleDiskCleanup(True);
+end;
+
 class procedure TSkImageCache.ClearMemoryCache;
 begin
   if FShuttingDown then Exit;
@@ -203,6 +487,7 @@ begin
   try
     FCache.Clear;
     FLruOrder.Clear;
+    FCurrentMemoryBytes := 0;
     FFailedUrls.Clear;
     FPermanentFailedUrls.Clear;
   finally
@@ -212,30 +497,48 @@ end;
 
 class procedure TSkImageCache.Unsubscribe(const AOwner: TObject);
 var
+  Token: UInt64;
   Url: string;
   CbList: TList<TCallbackInfo>;
   I: Integer;
-  Version: UInt64;
 begin
   if (AOwner = nil) or FShuttingDown then Exit;
 
   TMonitor.Enter(FLock);
   try
-    Version := 0;
-    FOwnerVersions.TryGetValue(AOwner, Version);
-    FOwnerVersions.AddOrSetValue(AOwner, Version + 1);
-    for Url in FPendingCallbacks.Keys do
+    if FOwnerTokens.TryGetValue(AOwner, Token) then
     begin
-      CbList := FPendingCallbacks[Url];
-      for I := CbList.Count - 1 downto 0 do
+      FOwnerTokens.Remove(AOwner);
+      FActiveTokens.Remove(Token);
+      for Url in FPendingCallbacks.Keys do
       begin
-        if CbList[I].Owner = AOwner then
-          CbList.Delete(I);
+        CbList := FPendingCallbacks[Url];
+        for I := CbList.Count - 1 downto 0 do
+        begin
+          if CbList[I].Token = Token then
+            CbList.Delete(I);
+        end;
       end;
     end;
   finally
     TMonitor.Exit(FLock);
   end;
+end;
+
+class function TSkImageCache.GetImageByToken(const AUrl: string; const AToken: UInt64;
+  const AOnLoaded: TImageLoadedProc;
+  const AMaxWidth: Integer; const AMaxHeight: Integer): ISkImage;
+var
+  LState: TSkImageState;
+begin
+  Result := GetImageByTokenEx(AUrl, AToken, AOnLoaded, LState, AMaxWidth, AMaxHeight);
+end;
+
+class function TSkImageCache.GetImageByTokenEx(const AUrl: string; const AToken: UInt64;
+  const AOnLoaded: TImageLoadedProc; out AState: TSkImageState;
+  const AMaxWidth: Integer; const AMaxHeight: Integer): ISkImage;
+begin
+  Result := InternalGetImageEx(AUrl, nil, AToken, True, AOnLoaded, AState, AMaxWidth, AMaxHeight);
 end;
 
 class function TSkImageCache.GetImage(const AUrl: string; const AOwner: TObject;
@@ -250,77 +553,118 @@ end;
 class function TSkImageCache.GetImageEx(const AUrl: string; const AOwner: TObject;
   const AOnLoaded: TImageLoadedProc; out AState: TSkImageState;
   const AMaxWidth: Integer; const AMaxHeight: Integer): ISkImage;
+begin
+  Result := InternalGetImageEx(AUrl, AOwner, ANONYMOUS_SUBSCRIBER_TOKEN, False,
+    AOnLoaded, AState, AMaxWidth, AMaxHeight);
+end;
+
+class function TSkImageCache.InternalGetImageEx(const AUrl: string; const AOwner: TObject;
+  const AExplicitToken: UInt64; const AUseExplicitToken: Boolean;
+  const AOnLoaded: TImageLoadedProc; out AState: TSkImageState;
+  const AMaxWidth, AMaxHeight: Integer): ISkImage;
 var
   LKey: string;
-  LOrigImg: ISkImage;
+  Entry, OrigEntry: TCacheEntry;
+  LOrigImg, LScaledImg: ISkImage;
   CbInfo: TCallbackInfo;
   CbList: TList<TCallbackInfo>;
+  LToken: UInt64;
   I: Integer;
 begin
   Result := nil;
   AState := isNone;
   if FShuttingDown or AUrl.Trim.IsEmpty then Exit;
 
+  LKey := GetCacheKey(AUrl, AMaxWidth, AMaxHeight);
+  LOrigImg := nil;
+
   TMonitor.Enter(FLock);
   try
     if FShuttingDown then Exit;
 
-    // 0. 检查永久失败黑名单：一旦确定失败或 404，后续绝对不再触发下载与扫光，0 开销秒级返回兜底态
+    // 0. 永久失败黑名单判定
     if FPermanentFailedUrls.ContainsKey(AUrl) then
     begin
       AState := isFailed;
       Exit;
     end;
 
-    // 1. 检查指定尺寸的 L1 内存缓存
-    LKey := GetCacheKey(AUrl, AMaxWidth, AMaxHeight);
-    if FCache.TryGetValue(LKey, Result) then
+    // 1. 命中目标尺寸 L1 内存缓存
+    if FCache.TryGetValue(LKey, Entry) then
     begin
       TouchLRU(LKey);
       AState := isSuccess;
-      Exit;
+      Exit(Entry.Image);
     end;
 
-    // 1.1 若请求的是特定裁剪尺寸，但原图已在内存中，直接从内存原图派生裁剪图，0 I/O 秒级完成
-    if (AMaxWidth > 0) and (AMaxHeight > 0) and FCache.TryGetValue(AUrl, LOrigImg) then
-    begin
-      Result := DownsampleImage(LOrigImg, AMaxWidth, AMaxHeight);
-      PutImage(LKey, Result);
-      AState := isSuccess;
-      Exit;
-    end;
+    // 1.1 若请求裁剪图且内存中恰好已有原图，提取接口引用后到锁外下采样
+    if (AMaxWidth > 0) and (AMaxHeight > 0) and FCache.TryGetValue(AUrl, OrigEntry) then
+      LOrigImg := OrigEntry.Image;
 
-    // 2. 未命中，记录回调订阅
-    AState := isLoading;
-    CbInfo.Owner := AOwner;
-    CbInfo.Proc := AOnLoaded;
-    CbInfo.OwnerVersion := 0;
-    CbInfo.MaxWidth := AMaxWidth;
-    CbInfo.MaxHeight := AMaxHeight;
-    if AOwner <> nil then
-      FOwnerVersions.TryGetValue(AOwner, CbInfo.OwnerVersion);
-
-    if FPendingCallbacks.TryGetValue(AUrl, CbList) then
+    // 1.2 未命中直接缓存且无原图时，直接在本轮锁内注册回调与入队
+    if LOrigImg = nil then
     begin
-      // 同一 Owner 对同一 URL 仅保留一份重绘订阅，彻底杜绝 60fps 堆积
-      if Assigned(AOnLoaded) then
+      AState := isLoading;
+      if AUseExplicitToken then
       begin
-        if AOwner <> nil then
+        LToken := AExplicitToken;
+        if not FActiveTokens.ContainsKey(LToken) then
+          FActiveTokens.AddOrSetValue(LToken, 1);
+      end
+      else
+        LToken := ResolveOwnerTokenLocked(AOwner);
+
+      CbInfo.Token := LToken;
+      CbInfo.Proc := AOnLoaded;
+      CbInfo.MaxWidth := AMaxWidth;
+      CbInfo.MaxHeight := AMaxHeight;
+
+      if FPendingCallbacks.TryGetValue(AUrl, CbList) then
+      begin
+        // 按 (Token, MaxWidth, MaxHeight) 去重：既防止匿名重复堆积，又不吞并同订阅者多尺寸请求
+        if Assigned(AOnLoaded) then
+        begin
           for I := 0 to CbList.Count - 1 do
-            if CbList[I].Owner = AOwner then Exit;
-        CbList.Add(CbInfo);
+            if (CbList[I].Token = LToken) and
+               (CbList[I].MaxWidth = AMaxWidth) and
+               (CbList[I].MaxHeight = AMaxHeight) then
+              Exit;
+          CbList.Add(CbInfo);
+        end;
+        Exit;
       end;
+
+      CbList := TList<TCallbackInfo>.Create;
+      if Assigned(AOnLoaded) then
+        CbList.Add(CbInfo);
+      FPendingCallbacks.Add(AUrl, CbList);
+
+      FWaitingQueue.Add(AUrl);
+      DispatchNextDownload;
       Exit;
     end;
+  finally
+    TMonitor.Exit(FLock);
+  end;
 
-    CbList := TList<TCallbackInfo>.Create;
-    if Assigned(AOnLoaded) then
-      CbList.Add(CbInfo);
-    FPendingCallbacks.Add(AUrl, CbList);
+  // 2. 锁外执行 CPU 密集型下采样，不阻塞其他线程与渲染
+  LScaledImg := DownsampleImage(LOrigImg, AMaxWidth, AMaxHeight);
+  LOrigImg := nil;
 
-    // 3. 加入下载调度队列
-    FWaitingQueue.Add(AUrl);
-    DispatchNextDownload;
+  TMonitor.Enter(FLock);
+  try
+    if FShuttingDown then Exit;
+    if FCache.TryGetValue(LKey, Entry) then
+    begin
+      TouchLRU(LKey);
+      Result := Entry.Image;
+    end
+    else
+    begin
+      PutImage(LKey, LScaledImg);
+      Result := LScaledImg;
+    end;
+    AState := isSuccess;
   finally
     TMonitor.Exit(FLock);
   end;
@@ -336,7 +680,6 @@ begin
     FPermanentFailedUrls.Remove(AUrl);
     FFailedUrls.Remove(AUrl);
 
-    // 清理本地磁盘可能存在的脏文件
     DiskFile := GetDiskCacheFilePath(AUrl);
     if TFile.Exists(DiskFile) then
     begin
@@ -373,7 +716,6 @@ begin
     NextUrl := FWaitingQueue[0];
     FWaitingQueue.Delete(0);
 
-    // 若已被标记为永久失败，直接丢弃
     if FPermanentFailedUrls.ContainsKey(NextUrl) then
       Continue;
 
@@ -394,7 +736,6 @@ var
   SrcRect, DstRect: TRectF;
 begin
   Result := AImage;
-  // 若未指定目标尺寸，或尺寸非法，保持原图品质，绝不裁剪！
   if (AImage = nil) or (AMaxWidth <= 0) or (AMaxHeight <= 0) then Exit;
 
   SrcW := AImage.Width;
@@ -430,149 +771,206 @@ begin
     LStatusCode: Integer;
     LFailCount: Integer;
     LIsFatalError: Boolean;
+    LDiskSaved: Boolean;
     CbList: TList<TCallbackInfo>;
     CbItem: TCallbackInfo;
+    DimSpecs: TList<TDimSpec>;
+    ScaledList: TList<TScaledResult>;
+    NeedOriginal: Boolean;
+    Dim: TDimSpec;
+    ScaledItem: TScaledResult;
     LKey: string;
-    I: Integer;
+    I, J: Integer;
+    ExistsDim: Boolean;
   begin
     LSkImage := nil;
-    LStatusCode := 0;
     LIsFatalError := False;
+    LDiskSaved := False;
+    DimSpecs := nil;
+    ScaledList := nil;
 
     try
-      // A. 先检查磁盘二级缓存 (磁盘中保存未被压缩破坏的原始完整图片)
-      if TFile.Exists(DiskFile) then
-      begin
-        try
-          LSkImage := TSkImage.MakeFromEncodedFile(DiskFile);
-        except
-          LSkImage := nil;
-        end;
-
-        // 若磁盘文件读取失败或解码无效（残缺脏文件），立即物理删除
-        if LSkImage = nil then
+      try
+        // A. 先检查磁盘二级缓存 (磁盘中保存原始编码图片)
+        if TFile.Exists(DiskFile) then
         begin
           try
-            TFile.Delete(DiskFile);
+            LSkImage := TSkImage.MakeFromEncodedFile(DiskFile);
           except
-          end;
-        end;
-      end;
-
-      // B. 磁盘未命中或无效，走 HTTP 下载
-      if LSkImage = nil then
-      begin
-        LHttp := THTTPClient.Create;
-        LStream := TMemoryStream.Create;
-        try
-          try
-            // 极速连接与响应超时 (2500ms)，绝不长期霸占工作线程
-            LHttp.ConnectionTimeout := 2500;
-            LHttp.ResponseTimeout := 2500;
-            LResponse := LHttp.Get(AUrl, LStream);
-            LStatusCode := LResponse.StatusCode;
-
-            if LStatusCode = 200 then
-            begin
-              LStream.Position := 0;
-              try
-                LSkImage := TSkImage.MakeFromEncodedStream(LStream);
-              except
-                LSkImage := nil;
-              end;
-
-              // 真正解码为有效图像后，才写入本地磁盘持久化缓存 (保存完整原图)
-              if LSkImage <> nil then
-              begin
-                try
-                  LStream.Position := 0;
-                  LStream.SaveToFile(DiskFile);
-                except
-              end;
-            end;
-          end
-          else
-          begin
-            // 404, 403, 410 等客户端不可恢复错误，直接视为致命错误，无需重复下载
-            if (LStatusCode >= 400) and (LStatusCode < 500) then
-              LIsFatalError := True;
             LSkImage := nil;
           end;
-        except
-          LSkImage := nil;
-        end;
-      finally
-        LStream.Free;
-        LHttp.Free;
-      end;
-    end;
-  finally
-    // D. 处理下载结果、按订阅者指定尺寸生成缓存、重试调度与熔断状态
-    TMonitor.Enter(FLock);
-    try
-      if LSkImage <> nil then
-      begin
-        // 1. 始终将完整原图存入主缓存 (Key = AUrl)，保障大图/详情页 100% 高清无损
-        PutImage(AUrl, LSkImage);
 
-        // 2. 遍历该 URL 的所有等待者，若指定了裁剪尺寸，则按需下采样生成独立尺寸的缓存
-        if FPendingCallbacks.TryGetValue(AUrl, CbList) then
-        begin
-          for I := 0 to CbList.Count - 1 do
-          begin
-            CbItem := CbList[I];
-            if (CbItem.MaxWidth > 0) and (CbItem.MaxHeight > 0) then
-            begin
-              LKey := GetCacheKey(AUrl, CbItem.MaxWidth, CbItem.MaxHeight);
-              if not FCache.ContainsKey(LKey) then
-              begin
-                try
-                  PutImage(LKey, DownsampleImage(LSkImage, CbItem.MaxWidth, CbItem.MaxHeight));
-                except
-                end;
-              end;
-            end;
-          end;
-        end;
-
-        FFailedUrls.Remove(AUrl);
-        FPermanentFailedUrls.Remove(AUrl);
-        if not FShuttingDown then
-          NotifyLoaded(AUrl);
-      end
-      else
-      begin
-          // 下载或解码失败：若磁盘上残留任何坏文件，立即物理清除
-          if TFile.Exists(DiskFile) then
+          if LSkImage = nil then
           begin
             try
               TFile.Delete(DiskFile);
             except
             end;
           end;
+        end;
 
-          // 核心重试与熔断判定：
-          // 1. 若为不可恢复错误 (如 404/403)；
-          // 2. 或本次已是重试 (AIsRetry = True)；
-          // 3. 或之前已有 1 次失败记录；
-          // => 达到“初次失败至多重试1次”上限，永久标记为 isFailed，后续绝不再次触发下载！
-          if LIsFatalError or AIsRetry or (FFailedUrls.TryGetValue(AUrl, LFailCount) and (LFailCount >= 1)) then
-          begin
-            FPermanentFailedUrls.AddOrSetValue(AUrl, 1);
-            FFailedUrls.Remove(AUrl);
-            // 通知订阅者切换为 isFailed 静态兜底态 (避免一直在 isLoading 占位)
-            if not FShuttingDown then
-              NotifyLoaded(AUrl);
-          end
-          else
-          begin
-            // 首次普通失败 (如网络偶发抖动)：记录失败 1 次，至多允许在后台自动重试 1 次
-            FFailedUrls.AddOrSetValue(AUrl, 1);
-            FWaitingQueue.Add(AUrl);
+        // B. 磁盘未命中或无效，走 HTTP 下载
+        if LSkImage = nil then
+        begin
+          LHttp := THTTPClient.Create;
+          LStream := TMemoryStream.Create;
+          try
+            try
+              LHttp.ConnectionTimeout := 2500;
+              LHttp.ResponseTimeout := 2500;
+              LResponse := LHttp.Get(AUrl, LStream);
+              LStatusCode := LResponse.StatusCode;
+
+              if LStatusCode = 200 then
+              begin
+                LStream.Position := 0;
+                try
+                  LSkImage := TSkImage.MakeFromEncodedStream(LStream);
+                except
+                  LSkImage := nil;
+                end;
+
+                if LSkImage <> nil then
+                begin
+                  try
+                    LStream.Position := 0;
+                    LStream.SaveToFile(DiskFile);
+                    LDiskSaved := True;
+                  except
+                  end;
+                end;
+              end
+              else
+              begin
+                if (LStatusCode >= 400) and (LStatusCode < 500) then
+                  LIsFatalError := True;
+                LSkImage := nil;
+              end;
+            except
+              LSkImage := nil;
+            end;
+          finally
+            LStream.Free;
+            LHttp.Free;
           end;
         end;
 
+        // C. 锁外完成全部尺寸下采样，绝不在 FLock 内执行栅格缩放
+        if (LSkImage <> nil) and (not FShuttingDown) then
+        begin
+          DimSpecs := TList<TDimSpec>.Create;
+          ScaledList := TList<TScaledResult>.Create;
+          NeedOriginal := False;
+
+          TMonitor.Enter(FLock);
+          try
+            if FPendingCallbacks.TryGetValue(AUrl, CbList) then
+            begin
+              for I := 0 to CbList.Count - 1 do
+              begin
+                CbItem := CbList[I];
+                if (CbItem.MaxWidth > 0) and (CbItem.MaxHeight > 0) then
+                begin
+                  ExistsDim := False;
+                  for J := 0 to DimSpecs.Count - 1 do
+                    if (DimSpecs[J].Width = CbItem.MaxWidth) and (DimSpecs[J].Height = CbItem.MaxHeight) then
+                    begin
+                      ExistsDim := True;
+                      Break;
+                    end;
+                  if not ExistsDim then
+                  begin
+                    Dim.Width := CbItem.MaxWidth;
+                    Dim.Height := CbItem.MaxHeight;
+                    DimSpecs.Add(Dim);
+                  end;
+                end
+                else
+                  NeedOriginal := True;
+              end;
+            end;
+          finally
+            TMonitor.Exit(FLock);
+          end;
+
+          for I := 0 to DimSpecs.Count - 1 do
+          begin
+            if FShuttingDown then Break;
+            LKey := GetCacheKey(AUrl, DimSpecs[I].Width, DimSpecs[I].Height);
+            try
+              ScaledItem.Key := LKey;
+              ScaledItem.Image := DownsampleImage(LSkImage, DimSpecs[I].Width, DimSpecs[I].Height);
+              if ScaledItem.Image <> nil then
+                ScaledList.Add(ScaledItem);
+            except
+            end;
+          end;
+
+          // D. 短暂持锁写入结果并触发通知（仅当明确存在原图需求时才将原图驻留 L1）
+          TMonitor.Enter(FLock);
+          try
+            if NeedOriginal or (ScaledList.Count = 0) then
+              PutImage(AUrl, LSkImage);
+            for I := 0 to ScaledList.Count - 1 do
+              PutImage(ScaledList[I].Key, ScaledList[I].Image);
+
+            FFailedUrls.Remove(AUrl);
+            FPermanentFailedUrls.Remove(AUrl);
+            if not FShuttingDown then
+              NotifyLoaded(AUrl);
+
+            Dec(FActiveDownloads);
+            DispatchNextDownload;
+            TMonitor.PulseAll(FLock);
+          finally
+            TMonitor.Exit(FLock);
+          end;
+
+          if LDiskSaved then
+            ScheduleDiskCleanup(False);
+          Exit;
+        end;
+      finally
+        DimSpecs.Free;
+        ScaledList.Free;
+      end;
+
+      // E. 失败分支：清理坏文件与处理重试/熔断
+      TMonitor.Enter(FLock);
+      try
+        if TFile.Exists(DiskFile) then
+        begin
+          try
+            TFile.Delete(DiskFile);
+          except
+          end;
+        end;
+
+        if LIsFatalError or AIsRetry or (FFailedUrls.TryGetValue(AUrl, LFailCount) and (LFailCount >= 1)) then
+        begin
+          FPermanentFailedUrls.AddOrSetValue(AUrl, 1);
+          FFailedUrls.Remove(AUrl);
+          if not FShuttingDown then
+            NotifyLoaded(AUrl);
+        end
+        else
+        begin
+          FFailedUrls.AddOrSetValue(AUrl, 1);
+          FWaitingQueue.Add(AUrl);
+        end;
+
         Dec(FActiveDownloads);
+        DispatchNextDownload;
+        TMonitor.PulseAll(FLock);
+      finally
+        TMonitor.Exit(FLock);
+      end;
+    except
+      // 兜底确保 FActiveDownloads 绝对平衡
+      TMonitor.Enter(FLock);
+      try
+        if FActiveDownloads > 0 then
+          Dec(FActiveDownloads);
         DispatchNextDownload;
         TMonitor.PulseAll(FLock);
       finally
@@ -593,7 +991,6 @@ begin
     Cb: TCallbackInfo;
     I: Integer;
     CanInvoke: Boolean;
-    Version: UInt64;
   begin
     if not NotificationsValid() then Exit;
     CbList := nil;
@@ -611,17 +1008,11 @@ begin
       for I := 0 to CbList.Count - 1 do
       begin
         Cb := CbList[I];
-        CanInvoke := True;
-        if Cb.Owner <> nil then
-        begin
-          TMonitor.Enter(FLock);
-          try
-            Version := 0;
-            FOwnerVersions.TryGetValue(Cb.Owner, Version);
-            CanInvoke := Version = Cb.OwnerVersion;
-          finally
-            TMonitor.Exit(FLock);
-          end;
+        TMonitor.Enter(FLock);
+        try
+          CanInvoke := FActiveTokens.ContainsKey(Cb.Token);
+        finally
+          TMonitor.Exit(FLock);
         end;
 
         if CanInvoke and Assigned(Cb.Proc) then

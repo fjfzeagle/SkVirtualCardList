@@ -5,18 +5,20 @@
 ## 核心架构速览
 
 - **[SkVirtualList.Core.pas](SkVirtualList.Core.pas)**：
-  - `TSkVirtualListView`：通用虚拟化滚动列表控件，支持惯性回弹（`TAniCalculations`）、防幽灵误触、双轴手势仲裁、单双列同屏异构混排与视口数学裁剪。
-  - `TSkRenderContext`：跨卡片复用画笔、跨平台中文字体自适应探测、SVG 路径缓存，实现单帧零堆内存抖动（Zero Heap Allocation）。
+  - `TSkVirtualListView`：通用虚拟化滚动列表控件，支持单权威惯性回弹（`TAniCalculations`）、防幽灵误触、双轴手势仲裁、单双列同屏异构混排与 O(log n + k) 二分视口裁剪，以及按需启停动画定时器。
+  - `TSkRenderContext`：跨卡片复用画笔、字体池化缓存、跨平台中文字体自适应探测、SVG 路径缓存，显著降低逐帧堆内存分配。
   - `ISkCardRenderer`：渲染器策略接口契约，支持画廊手势与智能巡航扩展协议。
+- **[SkZones.pas](SkZones.pas)**：
+  - 统一交互热区 ID 契约中心，区分 `ZONE_NONE`（0）哨兵与 `ZONE_CARD_MAIN`（1）卡片主体，并按号段隔离核心与业务热区。
 - **[SkUiDsl.pas](SkUiDsl.pas)**：
   - 声明式 UI DSL 原语：`HStack`, `VStack`, `Box`, `Spacer`, `SkText`, `AsyncImage`, `Carousel`, `SkSvg`, `SkCircle`, `SkBadge`。
-  - 支持 `Flex` 弹性伸缩、两端对齐（`Between`）、圆角阴影、多行折行自适应排版（`MaxLines` 智能截断与省略号 `...`）与子热区精确绑定（`OnClick(AZoneID)`）。
+  - 支持 `Flex` 弹性伸缩、两端对齐（`Between`）、圆角阴影、折行缓存与二分断行排版（`MaxLines` 智能截断与省略号 `...`）及子热区精确绑定（`OnClick(AZoneID)`）。
   - `TDeclarativeCardRenderer`：声明式渲染基类，集成布局测量与坐标缓存（`TCachedLayout`）。
 - **[SkImageCache.pas](SkImageCache.pas)**：
-  - L1 内存 LRU 淘汰（默认 80 容量上限）+ L2 磁盘持久化（MD5 散列）。
-  - 异步后台下载队列与最大 4 并发限流，同 Owner 自动合并去重，版本号防悬挂引用，`Destroy` 安全等待与生命周期安全。
+  - L1 内存字节预算 LRU 淘汰（默认 64MB 上限，按目标物理像素裁剪）+ L2 磁盘持久化（MD5 散列，默认 200MB 异步容量清理）。
+  - 异步后台下载队列与最大 4 并发限流，锁外解码与下采样，基于 `SubscriberToken` 的多尺寸安全去重与生命周期注销。
 - **[SkAsync.pas](SkAsync.pas)**：
-  - 原生线程池轻量封装，支持业务后台异步执行与主线程回调，严格保证 `Finally` 回调 100% 必然执行。
+  - 原生线程池轻量封装，支持业务后台异步执行、任务取消与脱锁主线程回调，保证 `Finally` 回调可靠执行。
 - **[SkCardRenderers.Biz.pas](SkCardRenderers.Biz.pas)**：
   - `TSingleProductCardRenderer`：单列大图商品卡（含加购子热区 `ZONE_ACTION_BUY` 与轮播热区 `ZONE_IMAGE_CAROUSEL`，支持真实物理动态测高与轮播节点常驻复用）。
   - `TDoubleMerchantCardRenderer`：双列网格商家卡（4:3 封面比例，高评分自动展开金牌服务条）。

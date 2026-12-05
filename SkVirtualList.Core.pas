@@ -6,29 +6,35 @@ uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, System.Math,
   System.Generics.Collections, System.IOUtils, System.Skia, FMX.Skia,
   FMX.Types, FMX.Controls, FMX.Graphics, FMX.InertialMovement,
-  SkImageCache;
+  SkImageCache, SkZones;
 
 const
   SVG_EMPTY_BOX = 'M20.54 5.23l-1.39-1.68C18.88 3.21 18.47 3 18 3H6c-.47 0-.88.21-1.16.55L3.46 5.23C3.17 5.57 3 6.02 3 6.5V19c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V6.5c0-.48-.17-.93-.46-1.27zM6.24 5h11.52l.83 1H5.42l.82-1zM5 19V8h14v11H5zm3-7h8v2H8z';
 
+  // 兼容别名：实际热区 ID 已统一收口至 SkZones
+  ZONE_CARD_MAIN      = SkZones.ZONE_CARD_MAIN;
+  ZONE_ACTION_BUY     = SkZones.ZONE_ACTION_BUY;
+  ZONE_IMAGE_CAROUSEL = SkZones.ZONE_IMAGE_CAROUSEL;
+
 type
-  // 共享渲染上下文：跨卡片复用画笔、字体与矢量缓存，实现 120 FPS 绘制零堆内存分配
+  // 共享渲染上下文：跨卡片复用画笔、字体池与矢量缓存，实现低堆内存分配绘制
   TSkRenderContext = class
   private
     FRegularTypeface: ISkTypeface;
     FBoldTypeface: ISkTypeface;
 
-    // 复用画笔对象
+    // 复用画笔与字体缓存池
     FPaintFill: ISkPaint;
     FPaintStroke: ISkPaint;
     FPaintShadow: ISkPaint;
-    FFontRegular: ISkFont;
-    FFontBold: ISkFont;
+    FFontCache: TDictionary<Integer, ISkFont>;
 
     // SVG 路径解析缓存
     FSvgCache: TDictionary<string, ISkPath>;
     FOnNeedRedraw: TProc;
     FShimmerPhase: Single;
+    FScreenScale: Single;
+    FSubscriberToken: UInt64;
 
     procedure InitTypefaces;
   public
@@ -64,6 +70,8 @@ type
 
     property OnNeedRedraw: TProc read FOnNeedRedraw write FOnNeedRedraw;
     property ShimmerPhase: Single read FShimmerPhase write FShimmerPhase;
+    property ScreenScale: Single read FScreenScale write FScreenScale;
+    property SubscriberToken: UInt64 read FSubscriberToken;
   end;
 
   // 渲染器策略契约接口：解耦业务外观、几何尺寸、命中测试与滚动引擎
@@ -87,12 +95,6 @@ type
     procedure OnImageSwipeFinished(AItem: TObject; const AIndexDelta: Integer);
   end;
 
-const
-  ZONE_CARD_MAIN      = 0;
-  ZONE_ACTION_BUY     = 1001;
-  ZONE_IMAGE_CAROUSEL = 1002;
-
-type
   TTouchMode = (tmNone, tmDeciding, tmVerticalScroll, tmHorizontalSwipe);
 
   TOnVirtualItemEvent = procedure(Sender: TObject; AIndex: Integer; AItem: TObject; AZoneID: Integer) of object;
@@ -110,9 +112,10 @@ type
     DurationMs: Single;
   end;
 
-  // 虚拟卡片槽位（紧凑值类型记录，100% 连续内存无 GC 抖动）
+  // 虚拟卡片槽位（紧凑值类型记录，含前缀最大底边用于 O(log n) 二分视口裁剪）
   TVirtualSlot = record
     Rect: TRectF;
+    PrefixMaxBottom: Single;
     Renderer: ISkCardRenderer;
   end;
 
@@ -124,15 +127,18 @@ type
     FItems: TObjectList<TObject>;
     FRenderer: ISkCardRenderer;
     FRendererMap: TDictionary<TClass, ISkCardRenderer>;
+    FRendererList: TArray<TPair<TClass, ISkCardRenderer>>;
     FSlots: TArray<TVirtualSlot>;
+    FSlotsDirty: Boolean;
+    FIsClearing: Boolean;
     FTotalContentHeight: Single;
     FItemSpacing: Single;
-    FScrollY: Single; // 滚动偏移量核心权威状态
+    FScrollY: Single; // 由 FAniCalculations 单向同步的滚动偏移状态
 
     // 触控交互与精准命中测试状态
     FIsMouseDown: Boolean;
+    FIsVerticalTracking: Boolean;
     FDownPos: TPointF;
-    FLastMousePos: TPointF;
     FHasDragged: Boolean;
     FPressedIndex: Integer;
     FPressedZoneID: Integer;
@@ -140,10 +146,10 @@ type
     FActiveSwipeItem: TObject;
     FSwipeImgWidth: Single;
 
-    // 轮播图平滑缓动动画队列 (支持手势回弹与视口内多卡片独立可控巡航)
+    // 轮播图平滑缓动动画队列
     FActiveSnaps: TList<TSnapAnimation>;
 
-    // 1. 回到顶部悬浮自绘按钮与平滑回滚微动画
+    // 回到顶部悬浮自绘按钮与平滑回滚微动画
     FEnableBackToTop: Boolean;
     FBackToTopAlpha: Single;
     FIsScrollingToTop: Boolean;
@@ -152,7 +158,7 @@ type
     FScrollToTopDuration: Single;
     FBackToTopPressed: Boolean;
 
-    // 2. 爆款轮播大卡自动巡航状态
+    // 自动巡航与骨架流光节流状态
     FEnableAutoCruise: Boolean;
     FAutoCruiseIntervalMs: Cardinal;
     FLastUserActionTime: UInt64;
@@ -179,17 +185,20 @@ type
     // 骨架屏与空状态
     FIsLoading: Boolean;
     FEmptyPrompt: string;
-    FShimmerPhase: Single;
 
     FOnItemClick: TOnVirtualItemEvent;
-
     FAnimationTimer: TTimer;
-    // 瀑布流与多列分栏排版记忆状态（支撑增量追加与局部重排）
+
+    // 瀑布流与多列分栏排版记忆状态
     FColBottomY: array[0..1] of Single;
     FColX: array[0..1] of Single;
     FColWidth: Single;
 
+    procedure HandleItemsNotify(Sender: TObject; const Item: TObject; Action: TCollectionNotification);
+    procedure CleanupItemReferences(const AItem: TObject);
+    procedure UpdateTimerState;
     procedure LayoutSlots(const AStartIdx, AEndIdx: Integer);
+    function GetVisibleSlotRange(const AViewTop, AViewBottom: Single; out AStartIdx, AEndIdx: Integer): Boolean;
     procedure UpdateScrollTargets;
     procedure HandleAnimationTimer(Sender: TObject);
     procedure StartSnapAnimation(AItem: TObject; const AStartOffset, ATargetOffset: Single;
@@ -199,12 +208,19 @@ type
     procedure DrawSkeleton(const ACanvas: ISkCanvas);
     procedure DrawEmptyState(const ACanvas: ISkCanvas);
     procedure HandleAniChange(Sender: TObject);
-    procedure ScrollByDelta(const ADeltaY: Single);
     function GetTotalContentHeight: Single;
     procedure InternalHitTest(const AScreenPt: TPointF; out AHitIdx, AHitZoneID: Integer);
     procedure CheckLoadMore;
     function GetBackToTopRect: TRectF;
+    function GetItemCount: Integer;
   protected
+    property Slots: TArray<TVirtualSlot> read FSlots;
+    property SlotsDirty: Boolean read FSlotsDirty;
+    property ActiveSnaps: TList<TSnapAnimation> read FActiveSnaps;
+    property AnimationTimer: TTimer read FAnimationTimer;
+    function QueryVisibleSlotRange(const AViewTop, AViewBottom: Single; out AStartIdx, AEndIdx: Integer): Boolean;
+    procedure TriggerSnapAnimationForTest(AItem: TObject; const AStartOffset, ATargetOffset: Single;
+      const AIndexDelta: Integer; const ADurationMs: Single);
     procedure MouseDown(Button: TMouseButton; Shift: TShiftState; X, Y: Single); override;
     procedure MouseMove(Shift: TShiftState; X, Y: Single); override;
     procedure MouseUp(Button: TMouseButton; Shift: TShiftState; X, Y: Single); override;
@@ -219,7 +235,16 @@ type
     procedure MouseWheel(Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean); override;
     procedure EndUpdate; override;
     procedure UpdateLayout;
-    // 局部更新与增量排版核心接口 (Partial Refresh)
+
+    // 受控数据集合操作接口
+    function AddItem(const AItem: TObject): Integer;
+    procedure AddItems(const AItems: array of TObject);
+    procedure InsertItem(const AIndex: Integer; const AItem: TObject);
+    procedure DeleteItem(const AIndex: Integer);
+    function RemoveItem(const AItem: TObject): Integer;
+    procedure ClearItems;
+
+    // 局部更新与增量排版核心接口
     procedure NotifyItemChanged(const AIndex: Integer; const AHeightChanged: Boolean = False); overload;
     procedure NotifyItemChanged(const AItem: TObject; const AHeightChanged: Boolean = False); overload;
     procedure NotifyItemRangeChanged(const AStartIndex, ACount: Integer; const AHeightChanged: Boolean = False);
@@ -229,11 +254,12 @@ type
     procedure SmoothScrollToTop;
     procedure TriggerEntranceAnimation;
     procedure FinishRefreshing;
-    procedure FinishFetch(const ASuccess: Boolean; const AHasMore: Boolean); overload;
-    procedure FinishFetch(const ANewItemsCount: Integer; const ASuccess: Boolean = True); overload;
+    procedure FinishFetch(const ASuccess: Boolean; const AHasMore: Boolean; const ANewCount: Integer = -1); overload;
+    procedure FinishFetch(const ANewItemsCount: Integer; const ASuccess: Boolean = True); overload; deprecated '请使用 FinishFetch(ASuccess, AHasMore, ANewCount)';
 
     property Context: TSkRenderContext read FContext;
     property Items: TObjectList<TObject> read FItems;
+    property ItemCount: Integer read GetItemCount;
     property Renderer: ISkCardRenderer read FRenderer write FRenderer;
     property ItemSpacing: Single read FItemSpacing write FItemSpacing;
     property OnItemClick: TOnVirtualItemEvent read FOnItemClick write FOnItemClick;
@@ -264,6 +290,9 @@ constructor TSkRenderContext.Create;
 begin
   inherited Create;
   FSvgCache := TDictionary<string, ISkPath>.Create;
+  FFontCache := TDictionary<Integer, ISkFont>.Create;
+  FScreenScale := 1.0;
+  FSubscriberToken := TSkImageCache.AcquireSubscriberToken;
 
   FPaintFill := TSkPaint.Create;
   FPaintFill.AntiAlias := True;
@@ -280,22 +309,20 @@ begin
   FPaintShadow.MaskFilter := TSkMaskFilter.MakeBlur(TSkBlurStyle.Normal, 4);
 
   InitTypefaces;
-
-  FFontRegular := TSkFont.Create(FRegularTypeface, 12);
-  FFontBold := TSkFont.Create(FBoldTypeface, 12);
 end;
 
 destructor TSkRenderContext.Destroy;
 begin
+  TSkImageCache.ReleaseSubscriberToken(FSubscriberToken);
   TSkImageCache.Unsubscribe(Self);
   FOnNeedRedraw := nil;
+  FFontCache.Free;
   FSvgCache.Free;
   inherited Destroy;
 end;
 
 procedure TSkRenderContext.InitTypefaces;
 const
-  // 1. Android 官方与各大主流厂商系统自带中文字体路径（优先级从高到低）
   AndroidRegularFonts: array[0..8] of string = (
     '/system/fonts/NotoSansCJK-Regular.ttc',
     '/system/fonts/NotoSansSC-Regular.otf',
@@ -316,7 +343,6 @@ const
     '/system/fonts/OPlusSans-Bold.ttf',
     '/system/fonts/SourceHanSansCN-Bold.otf'
   );
-  // 2. 桌面平台（Windows / macOS）字体族候选名
   DesktopCandidates: array[0..4] of string = (
     'Microsoft YaHei', 'PingFang SC', 'Source Han Sans CN',
     'Noto Sans CJK SC', 'SimHei'
@@ -332,7 +358,6 @@ begin
   FBoldTypeface := nil;
 
   {$IFDEF ANDROID}
-  // 在 Android 上优先从系统字体目录直接挂载真实中文字库
   for FontPath in AndroidRegularFonts do
   begin
     if TFile.Exists(FontPath) then
@@ -351,11 +376,9 @@ begin
     end;
   end;
 
-  // 若未找到独立粗体字库，复用常规字体
   if (FBoldTypeface = nil) and (FRegularTypeface <> nil) then
     FBoldTypeface := FRegularTypeface;
 
-  // 深度扫描兜底：若前序未命中，遍历 /system/fonts 寻找包含中文字征的文件
   if (FRegularTypeface = nil) and TDirectory.Exists('/system/fonts') then
   begin
     for FontPath in TDirectory.GetFiles('/system/fonts') do
@@ -377,7 +400,6 @@ begin
   end;
   {$ENDIF}
 
-  // Windows / macOS / iOS 桌面候选，或 Android 降级策略
   if FRegularTypeface = nil then
   begin
     for FontName in DesktopCandidates do
@@ -386,7 +408,6 @@ begin
       if Tf <> nil then
       begin
         LowerName := Tf.FamilyName.ToLower;
-        // 严格校验 FamilyName 是否真的匹配目标中文字体，防止被系统 Fallback（如 Roboto）假命中
         if LowerName.Contains('yahei') or LowerName.Contains('pingfang') or
            LowerName.Contains('simhei') or LowerName.Contains('cjk') or
            LowerName.Contains('han') then
@@ -419,16 +440,20 @@ begin
 end;
 
 function TSkRenderContext.Font(const ASize: Single; const ABold: Boolean): ISkFont;
+var
+  Key: Integer;
+  Tf: ISkTypeface;
 begin
-  if ABold then
+  // 按 (Size * 10, Bold) 缓存独立 ISkFont 实例，杜绝共享字号突变污染
+  Key := Round(Max(1.0, ASize) * 10) * 2 + Ord(ABold);
+  if not FFontCache.TryGetValue(Key, Result) then
   begin
-    FFontBold.Size := ASize;
-    Result := FFontBold;
-  end
-  else
-  begin
-    FFontRegular.Size := ASize;
-    Result := FFontRegular;
+    if ABold then
+      Tf := FBoldTypeface
+    else
+      Tf := FRegularTypeface;
+    Result := TSkFont.Create(Tf, ASize);
+    FFontCache.Add(Key, Result);
   end;
 end;
 
@@ -453,7 +478,7 @@ procedure TSkRenderContext.DrawCardBox(const ACanvas: ISkCanvas; const ARect: TR
   const AStrokeColor: TAlphaColor; const AStrokeWidth: Single;
   const AHasShadow: Boolean);
 var
-  RRect: TSkRoundRect;
+  RRect: ISkRoundRect;
   ShadowRect: TRectF;
 begin
   if AHasShadow then
@@ -463,11 +488,19 @@ begin
     ACanvas.DrawRoundRect(TSkRoundRect.Create(ShadowRect, ARadius, ARadius), FPaintShadow);
   end;
 
-  RRect := TSkRoundRect.Create(ARect, ARadius, ARadius);
-  ACanvas.DrawRoundRect(RRect, FillPaint(AFillColor));
-
-  if (AStrokeColor <> 0) and (AStrokeWidth > 0) then
-    ACanvas.DrawRoundRect(RRect, StrokePaint(AStrokeColor, AStrokeWidth));
+  if ARadius > 0 then
+  begin
+    RRect := TSkRoundRect.Create(ARect, ARadius, ARadius);
+    ACanvas.DrawRoundRect(RRect, FillPaint(AFillColor));
+    if (AStrokeColor <> 0) and (AStrokeWidth > 0) then
+      ACanvas.DrawRoundRect(RRect, StrokePaint(AStrokeColor, AStrokeWidth));
+  end
+  else
+  begin
+    ACanvas.DrawRect(ARect, FillPaint(AFillColor));
+    if (AStrokeColor <> 0) and (AStrokeWidth > 0) then
+      ACanvas.DrawRect(ARect, StrokePaint(AStrokeColor, AStrokeWidth));
+  end;
 end;
 
 procedure TSkRenderContext.DrawFastText(const ACanvas: ISkCanvas; const AText: string;
@@ -602,15 +635,22 @@ begin
   FContext := TSkRenderContext.Create;
   FContext.OnNeedRedraw := procedure
   begin
+    UpdateTimerState;
     Redraw;
   end;
   FItems := TObjectList<TObject>.Create(True);
+  FItems.OnNotify := HandleItemsNotify;
   FRendererMap := TDictionary<TClass, ISkCardRenderer>.Create;
+  FRendererList := nil;
+  FSlotsDirty := False;
+  FIsClearing := False;
   FItemSpacing := 8;
   FScrollY := 0;
   FPressedIndex := -1;
-  FPressedZoneID := -1;
+  FPressedZoneID := ZONE_NONE;
   FTouchMode := tmNone;
+  FIsMouseDown := False;
+  FIsVerticalTracking := False;
   FActiveSwipeItem := nil;
   FSwipeImgWidth := 0;
 
@@ -626,7 +666,6 @@ begin
   FEnablePullRefresh := True;
   FIsLoading := False;
   FEmptyPrompt := '暂无相关数据';
-  FShimmerPhase := 0;
   FActiveSnaps := TList<TSnapAnimation>.Create;
   FTotalContentHeight := 0;
 
@@ -638,6 +677,7 @@ begin
   FAutoCruiseIntervalMs := 3500;
   FLastUserActionTime := TThread.GetTickCount64;
   FLastAutoCruiseTime := TThread.GetTickCount64;
+  FLastShimmerRedrawTime := 0;
 
   FAniCalculations := TAniCalculations.Create(nil);
   FAniCalculations.Animation := True;
@@ -646,13 +686,14 @@ begin
   FAniCalculations.OnChanged := HandleAniChange;
 
   FAnimationTimer := TTimer.Create(Self);
-  FAnimationTimer.Interval := 20; // 50 FPS 现代动画高精度驱动心跳
+  FAnimationTimer.Interval := 250;
   FAnimationTimer.OnTimer := HandleAnimationTimer;
-  FAnimationTimer.Enabled := True;
+  FAnimationTimer.Enabled := False;
 end;
 
 destructor TSkVirtualListView.Destroy;
 begin
+  FIsClearing := True;
   FAnimationTimer.Free;
   FActiveSnaps.Free;
   TSkImageCache.Unsubscribe(Self);
@@ -663,13 +704,108 @@ begin
   inherited Destroy;
 end;
 
+function TSkVirtualListView.GetItemCount: Integer;
+begin
+  Result := FItems.Count;
+end;
+
+procedure TSkVirtualListView.CleanupItemReferences(const AItem: TObject);
+var
+  I: Integer;
+begin
+  if AItem = nil then Exit;
+
+  if FActiveSwipeItem = AItem then
+  begin
+    FActiveSwipeItem := nil;
+    if FTouchMode = tmHorizontalSwipe then
+      FTouchMode := tmNone;
+  end;
+
+  for I := FActiveSnaps.Count - 1 downto 0 do
+    if FActiveSnaps[I].Item = AItem then
+      FActiveSnaps.Delete(I);
+
+  if FRenderer <> nil then
+    FRenderer.ClearItemCache(AItem);
+  for I := 0 to High(FRendererList) do
+    if FRendererList[I].Value <> nil then
+      FRendererList[I].Value.ClearItemCache(AItem);
+end;
+
+procedure TSkVirtualListView.HandleItemsNotify(Sender: TObject; const Item: TObject; Action: TCollectionNotification);
+begin
+  if FIsClearing then Exit;
+
+  if Action in [cnRemoved, cnExtracted] then
+  begin
+    CleanupItemReferences(Item);
+    FPressedIndex := -1;
+    FPressedZoneID := ZONE_NONE;
+    FSlotsDirty := True;
+    UpdateTimerState;
+  end
+  else if Action = cnAdded then
+  begin
+    // 仅当非尾部追加（如中间 Insert）时才破坏历史槽位；尾部追加保持 FSlotsDirty 以支持增量排版
+    if (FItems.Count = 0) or (FItems[FItems.Count - 1] <> Item) then
+      FSlotsDirty := True;
+    UpdateTimerState;
+  end;
+end;
+
+procedure TSkVirtualListView.UpdateTimerState;
+var
+  NeedHighFreq, NeedLowFreq: Boolean;
+begin
+  if (csDestroying in ComponentState) or FIsClearing then
+  begin
+    FAnimationTimer.Enabled := False;
+    Exit;
+  end;
+
+  NeedHighFreq := FIsScrollingToTop or (FActiveSnaps.Count > 0);
+  NeedLowFreq := (FIsLoading and (FItems.Count = 0)) or
+                 TSkImageCache.HasActiveDownloads or
+                 (FEnableAutoCruise and (FItems.Count > 0));
+
+  if NeedHighFreq then
+  begin
+    FAnimationTimer.Interval := 16;
+    FAnimationTimer.Enabled := True;
+  end
+  else if NeedLowFreq then
+  begin
+    if (FIsLoading and (FItems.Count = 0)) or TSkImageCache.HasActiveDownloads then
+      FAnimationTimer.Interval := 60
+    else
+      FAnimationTimer.Interval := 250;
+    FAnimationTimer.Enabled := True;
+  end
+  else
+    FAnimationTimer.Enabled := False;
+end;
+
 procedure TSkVirtualListView.SetEnableAutoCruise(const AValue: Boolean);
 begin
   if FEnableAutoCruise <> AValue then
   begin
     FEnableAutoCruise := AValue;
     FLastAutoCruiseTime := TThread.GetTickCount64;
+    UpdateTimerState;
   end;
+end;
+
+function TSkVirtualListView.QueryVisibleSlotRange(const AViewTop, AViewBottom: Single;
+  out AStartIdx, AEndIdx: Integer): Boolean;
+begin
+  Result := GetVisibleSlotRange(AViewTop, AViewBottom, AStartIdx, AEndIdx);
+end;
+
+procedure TSkVirtualListView.TriggerSnapAnimationForTest(AItem: TObject; const AStartOffset, ATargetOffset: Single;
+  const AIndexDelta: Integer; const ADurationMs: Single);
+begin
+  StartSnapAnimation(AItem, AStartOffset, ATargetOffset, AIndexDelta, ADurationMs);
 end;
 
 procedure TSkVirtualListView.StartSnapAnimation(AItem: TObject; const AStartOffset, ATargetOffset: Single;
@@ -690,6 +826,7 @@ begin
       Anim.StartTime := TThread.GetTickCount64;
       Anim.DurationMs := ADurationMs;
       FActiveSnaps[I] := Anim;
+      UpdateTimerState;
       Exit;
     end;
   end;
@@ -701,6 +838,7 @@ begin
   Anim.StartTime := TThread.GetTickCount64;
   Anim.DurationMs := ADurationMs;
   FActiveSnaps.Add(Anim);
+  UpdateTimerState;
 end;
 
 procedure TSkVirtualListView.HandleAnimationTimer(Sender: TObject);
@@ -708,15 +846,15 @@ var
   NowTick, SnapElapsed, ScrollElapsed: UInt64;
   CruiseRenderer, ItemRenderer: ISkCardRenderer;
   CruiseImgW, AutoTargetOffset, SnapProgress, SnapEaseT, SnapCurOffset: Single;
-  AutoIndexDelta, I: Integer;
+  AutoIndexDelta, I, StartIdx, EndIdx: Integer;
   SnapAnim: TSnapAnimation;
-  HasTriggered: Boolean;
+  HasTriggered, HasDownloads: Boolean;
   CruiseItem: TObject;
   ScrollProgress, ScrollEaseT: Single;
 begin
   NowTick := TThread.GetTickCount64;
 
-  // 1. 若当前处于回到顶部平滑回滚动画中，由 20ms 定时器独立高频推进 (260ms Cubic-Ease-Out)
+  // 1. 回到顶部平滑动画 (260ms Cubic-Ease-Out)
   if FIsScrollingToTop then
   begin
     ScrollElapsed := NowTick - FScrollToTopStartTime;
@@ -729,15 +867,27 @@ begin
       FIsScrollingToTop := False;
       FScrollY := 0;
       FAniCalculations.ViewportPosition := TPointD.Create(0, 0);
+      UpdateTimerState;
     end;
     Redraw;
     Exit;
   end;
 
-  if FIsMouseDown then Exit;
-  if (Length(FSlots) = 0) or (FItems.Count = 0) then Exit;
+  // 2. 空列表加载中骨架屏动画节流推进 (替代原 Draw 内自激 Redraw)
+  if (FItems.Count = 0) and FIsLoading then
+  begin
+    Redraw;
+    Exit;
+  end;
 
-  // 2. 若当前存在轮播图平滑缓动动画，由 20ms 定时器逐帧推进各 Item
+  if FIsMouseDown then Exit;
+  if (Length(FSlots) = 0) or (FItems.Count = 0) then
+  begin
+    UpdateTimerState;
+    Exit;
+  end;
+
+  // 3. 轮播图平滑缓动动画
   if FActiveSnaps.Count > 0 then
   begin
     for I := FActiveSnaps.Count - 1 downto 0 do
@@ -759,28 +909,33 @@ begin
         FActiveSnaps.Delete(I);
       end;
     end;
+    if FActiveSnaps.Count = 0 then
+      UpdateTimerState;
     Redraw;
     Exit;
   end;
 
-  // 3. 检查是否触发下一次自动巡航（仅在 FEnableAutoCruise 开启时生效：静止保护 3 秒 + 巡航周期 3.5 秒）
+  // 4. 自动巡航（仅扫描 O(log n + k) 可见区间）
   if FEnableAutoCruise and (NowTick - FLastUserActionTime >= 3000) and (NowTick - FLastAutoCruiseTime >= FAutoCruiseIntervalMs) then
   begin
     HasTriggered := False;
-    // 遍历当前落在屏幕可视区域内的所有 Item，分别检测各个 Item 的巡航许可
-    for I := 0 to Min(High(FSlots), FItems.Count - 1) do
+    if GetVisibleSlotRange(FScrollY, FScrollY + Height, StartIdx, EndIdx) then
     begin
-      if (FSlots[I].Rect.Bottom > FScrollY) and (FSlots[I].Rect.Top < FScrollY + Height) then
+      for I := StartIdx to EndIdx do
       begin
-        CruiseItem := FItems[I];
-        CruiseRenderer := GetRendererForItem(CruiseItem);
-        // 精确判定：仅在当前 Item 明确开启了巡航开关（AutoCruise = True）时触发滑切
-        if (CruiseRenderer <> nil) and CruiseRenderer.CanAutoCruise(CruiseItem, ZONE_IMAGE_CAROUSEL, CruiseImgW) then
+        if (FSlots[I].Rect.Bottom > FScrollY) and (FSlots[I].Rect.Top < FScrollY + Height) then
         begin
-          if CruiseRenderer.ResolveSwipeTarget(CruiseItem, -CruiseImgW * 0.35, CruiseImgW, AutoTargetOffset, AutoIndexDelta) then
+          CruiseItem := FItems[I];
+          CruiseRenderer := FSlots[I].Renderer;
+          if CruiseRenderer = nil then
+            CruiseRenderer := GetRendererForItem(CruiseItem);
+          if (CruiseRenderer <> nil) and CruiseRenderer.CanAutoCruise(CruiseItem, ZONE_IMAGE_CAROUSEL, CruiseImgW) then
           begin
-            StartSnapAnimation(CruiseItem, 0, AutoTargetOffset, AutoIndexDelta, 240.0);
-            HasTriggered := True;
+            if CruiseRenderer.ResolveSwipeTarget(CruiseItem, -CruiseImgW * 0.35, CruiseImgW, AutoTargetOffset, AutoIndexDelta) then
+            begin
+              StartSnapAnimation(CruiseItem, 0, AutoTargetOffset, AutoIndexDelta, 240.0);
+              HasTriggered := True;
+            end;
           end;
         end;
       end;
@@ -793,32 +948,39 @@ begin
     end;
   end;
 
-  // 4. 若当前有后台网络图片处于活跃下载/排队中，推进脉冲扫光重绘 (每 80ms 刷新一帧)
-  // 【关键防卡死红线】：若用户 500ms 内有触摸、滚轮或正在拖拽滚动，严禁重绘抢占主线程，100% 算力保障滚动！
-  if TSkImageCache.HasActiveDownloads and (not FIsMouseDown) and
+  // 5. 后台下载中图片脉冲扫光重绘节流
+  HasDownloads := TSkImageCache.HasActiveDownloads;
+  if HasDownloads and (not FIsMouseDown) and
      (NowTick - FLastUserActionTime >= 500) and
      (NowTick - FLastShimmerRedrawTime >= 80) then
   begin
     FLastShimmerRedrawTime := NowTick;
     Redraw;
-  end;
+  end
+  else if not HasDownloads then
+    UpdateTimerState;
 end;
 
 function TSkVirtualListView.GetBackToTopRect: TRectF;
 begin
-  // 右下角悬浮按钮（直径 38px，右边距 14px，底边距 18px）
   Result := RectF(Width - 52, Height - 56, Width - 14, Height - 18);
 end;
 
 procedure TSkVirtualListView.SmoothScrollToTop;
 begin
   if FScrollY <= 1 then Exit;
+  if FAniCalculations <> nil then
+  begin
+    FAniCalculations.Animation := False;
+    FAniCalculations.Animation := True;
+  end;
   FIsScrollingToTop := True;
   FScrollToTopStart := FScrollY;
   FScrollToTopStartTime := TThread.GetTickCount64;
   FScrollToTopDuration := 260.0;
-  FBackToTopAlpha := 0.0; // 点击回到顶部后，悬浮按钮立即隐藏，不残留
+  FBackToTopAlpha := 0.0;
   FBackToTopPressed := False;
+  UpdateTimerState;
   Redraw;
 end;
 
@@ -828,26 +990,75 @@ begin
 end;
 
 procedure TSkVirtualListView.RegisterRenderer(const AItemClass: TClass; const ARenderer: ISkCardRenderer);
+var
+  I: Integer;
 begin
   FRendererMap.AddOrSetValue(AItemClass, ARenderer);
+  for I := 0 to High(FRendererList) do
+  begin
+    if FRendererList[I].Key = AItemClass then
+    begin
+      FRendererList[I].Value := ARenderer;
+      Exit;
+    end;
+  end;
+  SetLength(FRendererList, Length(FRendererList) + 1);
+  FRendererList[High(FRendererList)] := TPair<TClass, ISkCardRenderer>.Create(AItemClass, ARenderer);
 end;
 
 function TSkVirtualListView.GetRendererForItem(AItem: TObject): ISkCardRenderer;
 var
-  Pair: TPair<TClass, ISkCardRenderer>;
+  I: Integer;
 begin
   Result := nil;
   if AItem = nil then Exit;
 
-  // 优先匹配已注册的类或其派生类
-  for Pair in FRendererMap do
+  // O(1) 精确类命中，零枚举器分配
+  if FRendererMap.TryGetValue(AItem.ClassType, Result) then
+    Exit;
+
+  // 派生类回退遍历紧凑数组，避免字典枚举器堆分配
+  for I := 0 to High(FRendererList) do
   begin
-    if AItem.InheritsFrom(Pair.Key) then
-      Exit(Pair.Value);
+    if AItem.InheritsFrom(FRendererList[I].Key) then
+      Exit(FRendererList[I].Value);
   end;
 
-  // 回退至全局默认渲染器
   Result := FRenderer;
+end;
+
+function TSkVirtualListView.AddItem(const AItem: TObject): Integer;
+begin
+  Result := FItems.Add(AItem);
+end;
+
+procedure TSkVirtualListView.AddItems(const AItems: array of TObject);
+var
+  Item: TObject;
+begin
+  for Item in AItems do
+    FItems.Add(Item);
+end;
+
+procedure TSkVirtualListView.InsertItem(const AIndex: Integer; const AItem: TObject);
+begin
+  FItems.Insert(AIndex, AItem);
+end;
+
+procedure TSkVirtualListView.DeleteItem(const AIndex: Integer);
+begin
+  if (AIndex >= 0) and (AIndex < FItems.Count) then
+    FItems.Delete(AIndex);
+end;
+
+function TSkVirtualListView.RemoveItem(const AItem: TObject): Integer;
+begin
+  Result := FItems.Remove(AItem);
+end;
+
+procedure TSkVirtualListView.ClearItems;
+begin
+  Clear;
 end;
 
 function TSkVirtualListView.GetTotalContentHeight: Single;
@@ -864,7 +1075,6 @@ begin
   if (not FIsLoading) and (not FIsRefreshing) and (not FIsLoadingMore) and FHasMore and (Assigned(FOnLoadMore) or Assigned(FOnPageFetch)) then
   begin
     TotalH := GetTotalContentHeight;
-    // 当总高度超出视口且滚动接近底部，或当内容不足一屏且有后续数据时，平滑预拉取下一页
     if ((TotalH > Height) and ((FScrollY + Height) >= (TotalH - 200))) or
        ((TotalH <= Height) and (FItems.Count > 0)) then
     begin
@@ -874,7 +1084,6 @@ begin
         FOnPageFetch(Self, FTargetPageIndex, False)
       else if Assigned(FOnLoadMore) then
         FOnLoadMore(Self);
-      // 注意：静默拉取过程中不要触发重排与重绘，保持现有滑动完全匀速
     end;
   end;
 end;
@@ -897,59 +1106,60 @@ begin
   Redraw;
 end;
 
-procedure TSkVirtualListView.ScrollByDelta(const ADeltaY: Single);
-var
-  MinY, MaxY: Single;
-begin
-  if FIsRefreshing then
-    MinY := -60
-  else if FEnablePullRefresh then
-    MinY := -100
-  else
-    MinY := 0;
-
-  MaxY := Max(0, GetTotalContentHeight - Height);
-  FScrollY := EnsureRange(FScrollY + ADeltaY, MinY, MaxY);
-  FAniCalculations.ViewportPosition := TPointD.Create(0, FScrollY);
-  CheckLoadMore;
-  Redraw;
-end;
-
 procedure TSkVirtualListView.ScrollToTop;
 begin
+  FIsScrollingToTop := False;
+  if FAniCalculations <> nil then
+  begin
+    FAniCalculations.Animation := False;
+    FAniCalculations.Animation := True;
+    FAniCalculations.ViewportPosition := TPointD.Create(0, 0);
+  end;
   FScrollY := 0;
-  FAniCalculations.ViewportPosition := TPointD.Create(0, 0);
+  UpdateTimerState;
   Redraw;
 end;
 
 procedure TSkVirtualListView.Clear;
 var
-  Pair: TPair<TClass, ISkCardRenderer>;
+  I: Integer;
 begin
-  FAniCalculations.Animation := False;
-  FAniCalculations.Animation := True;
-  FActiveSnaps.Clear;
-  FActiveSwipeItem := nil;
-  FTouchMode := tmNone;
-  FPressedIndex := -1;
-  FPressedZoneID := -1;
-  FIsScrollingToTop := False;
-  FIsLoading := False;
-  FIsLoadingMore := False;
-  FIsRefreshing := False;
-  if FIsMouseDown or FBackToTopPressed then ReleaseCapture;
-  FBackToTopPressed := False;
-  FIsMouseDown := False;
-  FItems.Clear;
-  FPageIndex := 1;
-  FTargetPageIndex := 1;
-  FHasMore := True;
-  if FRenderer <> nil then
-    FRenderer.ClearCache;
-  for Pair in FRendererMap do
-    Pair.Value.ClearCache;
+  FIsClearing := True;
+  try
+    if FAniCalculations <> nil then
+    begin
+      FAniCalculations.Animation := False;
+      FAniCalculations.Animation := True;
+    end;
+    FActiveSnaps.Clear;
+    FActiveSwipeItem := nil;
+    FTouchMode := tmNone;
+    FPressedIndex := -1;
+    FPressedZoneID := ZONE_NONE;
+    FIsScrollingToTop := False;
+    FIsVerticalTracking := False;
+    FIsLoading := False;
+    FIsLoadingMore := False;
+    FIsRefreshing := False;
+    if FIsMouseDown or FBackToTopPressed then ReleaseCapture;
+    FBackToTopPressed := False;
+    FIsMouseDown := False;
+    FItems.Clear;
+    FSlotsDirty := False;
+    FPageIndex := 1;
+    FTargetPageIndex := 1;
+    FHasMore := True;
+    if FRenderer <> nil then
+      FRenderer.ClearCache;
+    for I := 0 to High(FRendererList) do
+      if FRendererList[I].Value <> nil then
+        FRendererList[I].Value.ClearCache;
+  finally
+    FIsClearing := False;
+  end;
   UpdateLayout;
   ScrollToTop;
+  UpdateTimerState;
 end;
 
 procedure TSkVirtualListView.FinishRefreshing;
@@ -968,11 +1178,14 @@ begin
   Redraw;
 end;
 
-procedure TSkVirtualListView.FinishFetch(const ASuccess: Boolean; const AHasMore: Boolean);
+procedure TSkVirtualListView.FinishFetch(const ASuccess: Boolean; const AHasMore: Boolean; const ANewCount: Integer);
+var
+  ActualAdded: Integer;
 begin
   FIsLoading := False;
   if ASuccess then
     FHasMore := AHasMore;
+
   if FIsRefreshing then
   begin
     if ASuccess then
@@ -985,43 +1198,25 @@ begin
     if ASuccess then
       FPageIndex := FTargetPageIndex;
     FIsLoadingMore := False;
-    if ASuccess and (FItems.Count > Length(FSlots)) then
-      NotifyItemsAppended(FItems.Count - Length(FSlots))
+    ActualAdded := FItems.Count - Length(FSlots);
+    if ASuccess and (not FSlotsDirty) and (ActualAdded > 0) and
+       ((ANewCount < 0) or (ANewCount = ActualAdded)) then
+      NotifyItemsAppended(ActualAdded)
     else
       UpdateLayout;
   end
   else
     UpdateLayout;
 
-  // 若加载后内容仍不足以铺满视口且尚有后续分页，自动触发补充拉取
+  UpdateTimerState;
+
   if ASuccess and FHasMore and (FItems.Count > 0) and (GetTotalContentHeight <= Height) then
     CheckLoadMore;
 end;
 
 procedure TSkVirtualListView.FinishFetch(const ANewItemsCount: Integer; const ASuccess: Boolean);
 begin
-  FIsLoading := False;
-  if ASuccess then
-    FHasMore := (ANewItemsCount >= FPageSize);
-  if FIsRefreshing then
-  begin
-    if ASuccess then
-      FPageIndex := 1;
-    FinishRefreshing;
-    UpdateLayout;
-  end
-  else if FIsLoadingMore then
-  begin
-    if ASuccess then
-      FPageIndex := FTargetPageIndex;
-    FIsLoadingMore := False;
-    if ASuccess and (ANewItemsCount > 0) then
-      NotifyItemsAppended(ANewItemsCount) // 增量追加，跳过历史卡片排版
-    else
-      UpdateLayout;
-  end
-  else
-    UpdateLayout;
+  FinishFetch(ASuccess, ANewItemsCount >= FPageSize, ANewItemsCount);
 end;
 
 procedure TSkVirtualListView.UpdateScrollTargets;
@@ -1045,9 +1240,14 @@ procedure TSkVirtualListView.LayoutSlots(const AStartIdx, AEndIdx: Integer);
 var
   I, SpanCount, CurCol: Integer;
   ItemRenderer: ISkCardRenderer;
-  ItemH, CurY: Single;
+  ItemH, CurY, PrevMaxBottom: Single;
 begin
   if (AStartIdx < 0) or (AStartIdx > AEndIdx) or (AEndIdx >= FItems.Count) then Exit;
+
+  if AStartIdx > 0 then
+    PrevMaxBottom := FSlots[AStartIdx - 1].PrefixMaxBottom
+  else
+    PrevMaxBottom := 0;
 
   for I := AStartIdx to AEndIdx do
   begin
@@ -1057,13 +1257,13 @@ begin
     if ItemRenderer = nil then
     begin
       FSlots[I].Rect := TRectF.Empty;
+      FSlots[I].PrefixMaxBottom := PrevMaxBottom;
       Continue;
     end;
 
     SpanCount := ItemRenderer.GetSpanCount;
     if SpanCount <= 1 then
     begin
-      // --- 单列全宽项 (SpanCount = 1) ---
       CurY := Max(FColBottomY[0], FColBottomY[1]);
       ItemH := ItemRenderer.GetItemHeight(FContext, Width - (FItemSpacing * 2), FItems[I]);
       FSlots[I].Rect := RectF(FItemSpacing, CurY, Width - FItemSpacing, CurY + ItemH);
@@ -1074,7 +1274,6 @@ begin
     end
     else
     begin
-      // --- 双列网格瀑布流 (SpanCount >= 2) - 贪心选取当前最短列 ---
       if FColBottomY[0] <= FColBottomY[1] then
         CurCol := 0
       else
@@ -1084,9 +1283,60 @@ begin
       FSlots[I].Rect := RectF(FColX[CurCol], FColBottomY[CurCol], FColX[CurCol] + FColWidth, FColBottomY[CurCol] + ItemH);
       FColBottomY[CurCol] := FColBottomY[CurCol] + ItemH + FItemSpacing;
     end;
+
+    PrevMaxBottom := Max(PrevMaxBottom, FSlots[I].Rect.Bottom);
+    FSlots[I].PrefixMaxBottom := PrevMaxBottom;
   end;
 
   FTotalContentHeight := Max(FColBottomY[0], FColBottomY[1]);
+end;
+
+function TSkVirtualListView.GetVisibleSlotRange(const AViewTop, AViewBottom: Single;
+  out AStartIdx, AEndIdx: Integer): Boolean;
+var
+  MaxIdx, Low, High, Mid: Integer;
+begin
+  Result := False;
+  AStartIdx := 0;
+  AEndIdx := -1;
+  MaxIdx := Min(System.High(FSlots), FItems.Count - 1);
+  if MaxIdx < 0 then Exit;
+
+  // 1. 二分下界：定位第一个 PrefixMaxBottom >= AViewTop 的槽位
+  Low := 0;
+  High := MaxIdx;
+  AStartIdx := MaxIdx + 1;
+  while Low <= High do
+  begin
+    Mid := (Low + High) div 2;
+    if FSlots[Mid].PrefixMaxBottom >= AViewTop then
+    begin
+      AStartIdx := Mid;
+      High := Mid - 1;
+    end
+    else
+      Low := Mid + 1;
+  end;
+
+  if AStartIdx > MaxIdx then Exit;
+
+  // 2. 二分上界：利用 Rect.Top 单调非递减性质定位最后一个 Rect.Top <= AViewBottom 的槽位
+  Low := AStartIdx;
+  High := MaxIdx;
+  AEndIdx := AStartIdx - 1;
+  while Low <= High do
+  begin
+    Mid := (Low + High) div 2;
+    if FSlots[Mid].Rect.Top <= AViewBottom then
+    begin
+      AEndIdx := Mid;
+      Low := Mid + 1;
+    end
+    else
+      High := Mid - 1;
+  end;
+
+  Result := (AStartIdx <= AEndIdx);
 end;
 
 procedure TSkVirtualListView.EndUpdate;
@@ -1103,6 +1353,7 @@ procedure TSkVirtualListView.UpdateLayout;
 var
   TotalCols, C: Integer;
 begin
+  FSlotsDirty := False;
   SetLength(FSlots, FItems.Count);
   if FItems.Count = 0 then
   begin
@@ -1110,6 +1361,7 @@ begin
     FColBottomY[0] := 0;
     FColBottomY[1] := 0;
     UpdateScrollTargets;
+    UpdateTimerState;
     Redraw;
     Exit;
   end;
@@ -1124,29 +1376,39 @@ begin
 
   LayoutSlots(0, FItems.Count - 1);
   UpdateScrollTargets;
+  UpdateTimerState;
   Redraw;
 end;
 
 procedure TSkVirtualListView.NotifyItemsAppended(const ANewCount: Integer);
 var
-  OldCount: Integer;
+  OldCount, ActualAdded: Integer;
 begin
-  if ANewCount <= 0 then Exit;
   OldCount := Length(FSlots);
+  ActualAdded := FItems.Count - OldCount;
 
-  // 若之前无插槽或列宽尚未初始化，直接全量 UpdateLayout
-  if (OldCount = 0) or (FColWidth <= 0) then
+  // 守卫校验：增量为负、曾发生元素删除(OldCount > 0 且 Dirty)或实际数不符时安全回退全量排版
+  if (ANewCount <= 0) or (ActualAdded <= 0) or (OldCount = 0) or (FColWidth <= 0) then
   begin
+    Assert((ANewCount <= 0) or (ActualAdded = ANewCount) or FSlotsDirty,
+      'NotifyItemsAppended 增量计数与列表实际新增数不一致');
     UpdateLayout;
     Exit;
   end;
 
-  // 增量扩充插槽数组大小
-  SetLength(FSlots, FItems.Count);
+  if (ANewCount <> ActualAdded) then
+  begin
+    Assert(False, Format('NotifyItemsAppended 传入增量(%d)与实际新增(%d)不一致，已回退 UpdateLayout',
+      [ANewCount, ActualAdded]));
+    UpdateLayout;
+    Exit;
+  end;
 
-  // 仅计算新增项的插槽位置，继承并推进已有列底
+  FSlotsDirty := False;
+  SetLength(FSlots, FItems.Count);
   LayoutSlots(OldCount, FItems.Count - 1);
   UpdateScrollTargets;
+  UpdateTimerState;
   Redraw;
 end;
 
@@ -1154,10 +1416,15 @@ procedure TSkVirtualListView.NotifyItemChanged(const AIndex: Integer; const AHei
 var
   ItemRenderer: ISkCardRenderer;
   AItem: TObject;
-  OldH, NewH, DeltaH: Single;
+  OldH, NewH, DeltaH, PrevMax: Single;
   I: Integer;
 begin
-  if (AIndex < 0) or (AIndex >= Length(FSlots)) or (AIndex >= FItems.Count) then Exit;
+  if (AIndex < 0) or (AIndex >= FItems.Count) then Exit;
+  if FSlotsDirty or (Length(FSlots) <> FItems.Count) then
+  begin
+    UpdateLayout;
+    Exit;
+  end;
 
   AItem := FItems[AIndex];
   ItemRenderer := GetRendererForItem(AItem);
@@ -1166,7 +1433,6 @@ begin
 
   if not AHeightChanged then
   begin
-    // 等高变更 (如点赞、价格、库存等文本微调)：几何尺寸绝对不变，0 计算开销原地重绘
     Redraw;
     Exit;
   end;
@@ -1188,12 +1454,20 @@ begin
 
   if ItemRenderer.GetSpanCount <= 1 then
   begin
-    // 单列全宽项变高：自受影响项向后整体平移 DeltaH
     FSlots[AIndex].Rect.Bottom := FSlots[AIndex].Rect.Top + NewH;
+    if AIndex > 0 then
+      PrevMax := FSlots[AIndex - 1].PrefixMaxBottom
+    else
+      PrevMax := 0;
+    FSlots[AIndex].PrefixMaxBottom := Max(PrevMax, FSlots[AIndex].Rect.Bottom);
+    PrevMax := FSlots[AIndex].PrefixMaxBottom;
+
     for I := AIndex + 1 to High(FSlots) do
     begin
       FSlots[I].Rect.Top := FSlots[I].Rect.Top + DeltaH;
       FSlots[I].Rect.Bottom := FSlots[I].Rect.Bottom + DeltaH;
+      PrevMax := Max(PrevMax, FSlots[I].Rect.Bottom);
+      FSlots[I].PrefixMaxBottom := PrevMax;
     end;
     FTotalContentHeight := FTotalContentHeight + DeltaH;
     FColBottomY[0] := FColBottomY[0] + DeltaH;
@@ -1202,10 +1476,7 @@ begin
     Redraw;
   end
   else
-  begin
-    // 双列网格瀑布流变高：触发整表重排
     UpdateLayout;
-  end;
 end;
 
 procedure TSkVirtualListView.NotifyItemChanged(const AItem: TObject; const AHeightChanged: Boolean);
@@ -1231,7 +1502,7 @@ begin
       R.ClearItemCache(FItems[I]);
   end;
 
-  if not AHeightChanged then
+  if (not AHeightChanged) and (not FSlotsDirty) and (Length(FSlots) = FItems.Count) then
     Redraw
   else
     UpdateLayout;
@@ -1245,23 +1516,22 @@ end;
 
 procedure TSkVirtualListView.InternalHitTest(const AScreenPt: TPointF; out AHitIdx, AHitZoneID: Integer);
 var
-  I, MaxIdx: Integer;
+  I, StartIdx, EndIdx: Integer;
   AbsPt: TPointF;
   CardRect: TRectF;
 begin
   AHitIdx := -1;
-  AHitZoneID := 0;
-  if (Length(FSlots) = 0) or (FItems.Count = 0) then Exit;
+  AHitZoneID := ZONE_NONE;
+  if FItems.Count = 0 then Exit;
+  if FSlotsDirty or (Length(FSlots) <> FItems.Count) then
+    UpdateLayout;
+  if Length(FSlots) = 0 then Exit;
 
   AbsPt := PointF(AScreenPt.X, AScreenPt.Y + FScrollY);
-  MaxIdx := Min(High(FSlots), FItems.Count - 1);
+  if not GetVisibleSlotRange(AbsPt.Y, AbsPt.Y, StartIdx, EndIdx) then Exit;
 
-  for I := 0 to MaxIdx do
+  for I := StartIdx to EndIdx do
   begin
-    if FSlots[I].Rect.Bottom < FScrollY then Continue;
-    // 增加 300px 安全冗余缓冲，防止双列不等高瀑布流中某列项因微小交错而被提前 Break 误杀
-    if FSlots[I].Rect.Top > (FScrollY + Height + 300) then Break;
-
     if FSlots[I].Rect.Contains(AbsPt) then
     begin
       AHitIdx := I;
@@ -1274,7 +1544,7 @@ begin
       if (I < FItems.Count) and (FSlots[I].Renderer <> nil) then
         AHitZoneID := FSlots[I].Renderer.HitTestCard(FItems[I], CardRect, AScreenPt)
       else
-        AHitZoneID := 0;
+        AHitZoneID := ZONE_CARD_MAIN;
       Break;
     end;
   end;
@@ -1288,18 +1558,17 @@ begin
   inherited MouseDown(Button, Shift, X, Y);
   if Button = TMouseButton.mbLeft then
   begin
-    // 【核心修复 1】即按即停：通过重置动力学计算引擎立即刹车并将速度向量清零
     if FAniCalculations <> nil then
     begin
       FAniCalculations.Animation := False;
       FAniCalculations.Animation := True;
     end;
 
-    // 终止回顶平滑微动画与轮播图吸附缓动队列
     FIsScrollingToTop := False;
+    FIsVerticalTracking := False;
     FActiveSnaps.Clear;
+    UpdateTimerState;
 
-    // 1. 优先拦截点击回到顶部悬浮按钮 (只要滚动超过 180px 且在按钮区域内，100% 立即响应)
     if FEnableBackToTop and (FScrollY > 180) and GetBackToTopRect.Contains(PointF(X, Y)) then
     begin
       if CanFocus then SetFocus;
@@ -1312,7 +1581,6 @@ begin
     if CanFocus then SetFocus;
     FIsMouseDown := True;
     FDownPos := PointF(X, Y);
-    FLastMousePos := FDownPos;
     FHasDragged := False;
     FTouchMode := tmDeciding;
     FActiveSwipeItem := nil;
@@ -1324,16 +1592,13 @@ begin
     FPressedIndex := HitIdx;
     FPressedZoneID := HitZoneID;
 
-    // 探测当前卡片是否支持图片手势轮播
     if (HitIdx >= 0) and (HitIdx < FItems.Count) then
     begin
       ItemRenderer := GetRendererForItem(FItems[HitIdx]);
       if (ItemRenderer <> nil) and ItemRenderer.CanSwipeImage(FItems[HitIdx], HitZoneID, FSwipeImgWidth) then
         FActiveSwipeItem := FItems[HitIdx];
     end;
-
-    // 桥接惯性动力学计算引擎
-    FAniCalculations.MouseDown(X, Y);
+    Redraw;
   end;
 end;
 
@@ -1354,12 +1619,11 @@ begin
   FLastUserActionTime := TThread.GetTickCount64;
   CurPos := PointF(X, Y);
 
-  // 处于仲裁阶段且移动超过 6px 阈值：进行 45° 向量裁决
   if (FTouchMode = tmDeciding) and (CurPos.Distance(FDownPos) > 6) then
   begin
     FHasDragged := True;
     FPressedIndex := -1;
-    FPressedZoneID := -1;
+    FPressedZoneID := ZONE_NONE;
 
     DeltaX := CurPos.X - FDownPos.X;
     DeltaY := CurPos.Y - FDownPos.Y;
@@ -1367,20 +1631,17 @@ begin
     if (FActiveSwipeItem <> nil) and (Abs(DeltaX) > Abs(DeltaY)) then
       FTouchMode := tmHorizontalSwipe
     else
+    begin
       FTouchMode := tmVerticalScroll;
+      // 唯一垂直滚动权威：仅在裁决为垂直滚动瞬间接入 TAniCalculations
+      FIsVerticalTracking := True;
+      FAniCalculations.MouseDown(X, Y);
+    end;
   end;
 
   case FTouchMode of
     tmVerticalScroll:
-      begin
-        DeltaY := CurPos.Y - FLastMousePos.Y;
-        if Abs(DeltaY) > 0.1 then
-        begin
-          ScrollByDelta(-DeltaY);
-          FLastMousePos := CurPos;
-        end;
-        FAniCalculations.MouseMove(X, Y);
-      end;
+      FAniCalculations.MouseMove(X, Y);
 
     tmHorizontalSwipe:
       begin
@@ -1402,6 +1663,7 @@ var
   HitIdx, HitZoneID, NextIndexDelta: Integer;
   DeltaX, TargetOffset: Single;
   ItemRenderer: ISkCardRenderer;
+  WasVerticalTracking: Boolean;
 begin
   inherited MouseUp(Button, Shift, X, Y);
   if Button = TMouseButton.mbLeft then
@@ -1417,6 +1679,8 @@ begin
     end;
 
     FIsMouseDown := False;
+    WasVerticalTracking := FIsVerticalTracking;
+    FIsVerticalTracking := False;
     FLastUserActionTime := TThread.GetTickCount64;
 
     if (FTouchMode = tmHorizontalSwipe) and (FActiveSwipeItem <> nil) then
@@ -1424,9 +1688,7 @@ begin
       DeltaX := PointF(X, Y).X - FDownPos.X;
       ItemRenderer := GetRendererForItem(FActiveSwipeItem);
       if (ItemRenderer <> nil) and ItemRenderer.ResolveSwipeTarget(FActiveSwipeItem, DeltaX, FSwipeImgWidth, TargetOffset, NextIndexDelta) then
-      begin
-        StartSnapAnimation(FActiveSwipeItem, DeltaX, TargetOffset, NextIndexDelta, 160.0);
-      end
+        StartSnapAnimation(FActiveSwipeItem, DeltaX, TargetOffset, NextIndexDelta, 160.0)
       else if ItemRenderer <> nil then
         ItemRenderer.OnImageSwipeEnd(FActiveSwipeItem, DeltaX, FSwipeImgWidth);
 
@@ -1435,36 +1697,36 @@ begin
     end
     else
     begin
-      // 下拉刷新判定：若下拉超过 50px 且松手
-      if FEnablePullRefresh and (not FIsLoading) and (not FIsLoadingMore) and (not FIsRefreshing) and (Assigned(FOnRefresh) or Assigned(FOnPageFetch)) and (FScrollY <= -50) then
+      if WasVerticalTracking then
       begin
-        FIsRefreshing := True;
-        FTargetPageIndex := 1;
-        FScrollY := -60;
-        UpdateScrollTargets;
-        FAniCalculations.ViewportPosition := TPointD.Create(0, -60);
-        if Assigned(FOnPageFetch) then
-          FOnPageFetch(Self, 1, True)
-        else if Assigned(FOnRefresh) then
-          FOnRefresh(Self);
-      end
-      else
-      begin
-        // 未触发下拉刷新时，交由惯性引擎计算物理甩动或弹性回弹
-        FAniCalculations.MouseUp(X, Y);
+        // 下拉刷新判定统一读取由 FAniCalculations 同步出的唯一权威 FScrollY
+        if FEnablePullRefresh and (not FIsLoading) and (not FIsLoadingMore) and (not FIsRefreshing) and
+           (Assigned(FOnRefresh) or Assigned(FOnPageFetch)) and (FScrollY <= -50) then
+        begin
+          FIsRefreshing := True;
+          FTargetPageIndex := 1;
+          UpdateScrollTargets;
+          FAniCalculations.MouseUp(X, Y);
+          if Assigned(FOnPageFetch) then
+            FOnPageFetch(Self, 1, True)
+          else if Assigned(FOnRefresh) then
+            FOnRefresh(Self);
+        end
+        else
+          FAniCalculations.MouseUp(X, Y);
       end;
 
       if not FHasDragged then
       begin
         InternalHitTest(PointF(X, Y), HitIdx, HitZoneID);
-        if (HitIdx >= 0) and Assigned(FOnItemClick) then
+        if (HitIdx >= 0) and (HitIdx < FItems.Count) and Assigned(FOnItemClick) then
           FOnItemClick(Self, HitIdx, FItems[HitIdx], HitZoneID);
       end;
     end;
 
     FTouchMode := tmNone;
     FPressedIndex := -1;
-    FPressedZoneID := -1;
+    FPressedZoneID := ZONE_NONE;
     Redraw;
   end;
 end;
@@ -1474,7 +1736,7 @@ begin
   if FIsLoading <> AValue then
   begin
     FIsLoading := AValue;
-    FShimmerPhase := 0;
+    UpdateTimerState;
     Redraw;
   end;
 end;
@@ -1488,12 +1750,14 @@ var
   ShimmerPaint: ISkPaint;
   CRec: TAlphaColorRec;
   GrayVal: Integer;
+  PhaseRad: Single;
 begin
   SpanCount := 1;
   if FRenderer <> nil then
     SpanCount := Max(1, FRenderer.GetSpanCount);
 
   CRec.A := $FF;
+  PhaseRad := FContext.ShimmerPhase * 2 * Pi;
 
   if SpanCount = 1 then
   begin
@@ -1512,51 +1776,37 @@ begin
       );
       if (CardRect.Bottom < 0) or (CardRect.Top > Height) then Continue;
 
-      // 1. 骨架白色底卡片
       FContext.DrawCardBox(ACanvas, CardRect, TAlphaColors.White, 8, 0, 0, True);
 
-      // 2. 呼吸流光颜色计算 (230 ~ 246 之间平滑正弦波动)
-      GrayVal := EnsureRange(Round(236 + 10 * Sin(FShimmerPhase * Pi + R * 0.4)), 0, 255);
+      GrayVal := EnsureRange(Round(236 + 10 * Sin(PhaseRad + R * 0.4)), 0, 255);
       CRec.R := GrayVal;
       CRec.G := GrayVal;
       CRec.B := GrayVal;
       ShimmerColor := CRec.Color;
       ShimmerPaint := FContext.FillPaint(ShimmerColor);
 
-      // 3. 左侧封面图占位块
-      ACanvas.DrawRoundRect(TSkRoundRect.Create(
-        RectF(CardRect.Left + 8, CardRect.Top + 8, CardRect.Left + 104, CardRect.Top + 122), 6, 6),
+      ACanvas.DrawRoundRect(
+        RectF(CardRect.Left + 8, CardRect.Top + 8, CardRect.Left + 104, CardRect.Top + 122), 6, 6,
         ShimmerPaint);
-
-      // 4. 右侧标题长条占位
-      ACanvas.DrawRoundRect(TSkRoundRect.Create(
-        RectF(CardRect.Left + 114, CardRect.Top + 12, CardRect.Right - 36, CardRect.Top + 28), 4, 4),
+      ACanvas.DrawRoundRect(
+        RectF(CardRect.Left + 114, CardRect.Top + 12, CardRect.Right - 36, CardRect.Top + 28), 4, 4,
         ShimmerPaint);
-
-      // 5. 右侧副标题占位条
-      ACanvas.DrawRoundRect(TSkRoundRect.Create(
-        RectF(CardRect.Left + 114, CardRect.Top + 36, CardRect.Right - 90, CardRect.Top + 48), 4, 4),
+      ACanvas.DrawRoundRect(
+        RectF(CardRect.Left + 114, CardRect.Top + 36, CardRect.Right - 90, CardRect.Top + 48), 4, 4,
         ShimmerPaint);
-
-      // 6. 右侧标签占位条
-      ACanvas.DrawRoundRect(TSkRoundRect.Create(
-        RectF(CardRect.Left + 114, CardRect.Top + 58, CardRect.Left + 176, CardRect.Top + 70), 3, 3),
+      ACanvas.DrawRoundRect(
+        RectF(CardRect.Left + 114, CardRect.Top + 58, CardRect.Left + 176, CardRect.Top + 70), 3, 3,
         ShimmerPaint);
-
-      // 7. 底部价格占位条
-      ACanvas.DrawRoundRect(TSkRoundRect.Create(
-        RectF(CardRect.Left + 114, CardRect.Bottom - 30, CardRect.Left + 180, CardRect.Bottom - 12), 4, 4),
+      ACanvas.DrawRoundRect(
+        RectF(CardRect.Left + 114, CardRect.Bottom - 30, CardRect.Left + 180, CardRect.Bottom - 12), 4, 4,
         ShimmerPaint);
-
-      // 8. 底部加购按钮占位块
-      ACanvas.DrawRoundRect(TSkRoundRect.Create(
-        RectF(CardRect.Right - 82, CardRect.Bottom - 34, CardRect.Right - 8, CardRect.Bottom - 8), 4, 4),
+      ACanvas.DrawRoundRect(
+        RectF(CardRect.Right - 82, CardRect.Bottom - 34, CardRect.Right - 8, CardRect.Bottom - 8), 4, 4,
         ShimmerPaint);
     end;
   end
   else
   begin
-    // 双列网格骨架屏 (SpanCount = 2)
     ColWidth := Max(10, (Width - (FItemSpacing * (SpanCount + 1))) / SpanCount);
     CardHeight := 202;
     if FRenderer <> nil then
@@ -1576,31 +1826,24 @@ begin
 
         FContext.DrawCardBox(ACanvas, CardRect, TAlphaColors.White, 8, 0, 0, True);
 
-        GrayVal := EnsureRange(Round(236 + 10 * Sin(FShimmerPhase * Pi + (R * SpanCount + C) * 0.4)), 0, 255);
+        GrayVal := EnsureRange(Round(236 + 10 * Sin(PhaseRad + (R * SpanCount + C) * 0.4)), 0, 255);
         CRec.R := GrayVal;
         CRec.G := GrayVal;
         CRec.B := GrayVal;
         ShimmerColor := CRec.Color;
         ShimmerPaint := FContext.FillPaint(ShimmerColor);
 
-        // 封面图
-        ACanvas.DrawRoundRect(TSkRoundRect.Create(
-          RectF(CardRect.Left + 8, CardRect.Top + 8, CardRect.Right - 8, CardRect.Top + 120), 6, 6),
+        ACanvas.DrawRoundRect(
+          RectF(CardRect.Left + 8, CardRect.Top + 8, CardRect.Right - 8, CardRect.Top + 120), 6, 6,
           ShimmerPaint);
-
-        // 店名
-        ACanvas.DrawRoundRect(TSkRoundRect.Create(
-          RectF(CardRect.Left + 8, CardRect.Top + 130, CardRect.Right - 24, CardRect.Top + 146), 4, 4),
+        ACanvas.DrawRoundRect(
+          RectF(CardRect.Left + 8, CardRect.Top + 130, CardRect.Right - 24, CardRect.Top + 146), 4, 4,
           ShimmerPaint);
-
-        // 地址
-        ACanvas.DrawRoundRect(TSkRoundRect.Create(
-          RectF(CardRect.Left + 8, CardRect.Top + 154, CardRect.Right - 48, CardRect.Top + 166), 4, 4),
+        ACanvas.DrawRoundRect(
+          RectF(CardRect.Left + 8, CardRect.Top + 154, CardRect.Right - 48, CardRect.Top + 166), 4, 4,
           ShimmerPaint);
-
-        // 评分与月售
-        ACanvas.DrawRoundRect(TSkRoundRect.Create(
-          RectF(CardRect.Left + 8, CardRect.Top + 176, CardRect.Left + 72, CardRect.Bottom - 8), 4, 4),
+        ACanvas.DrawRoundRect(
+          RectF(CardRect.Left + 8, CardRect.Top + 176, CardRect.Left + 72, CardRect.Bottom - 8), 4, 4,
           ShimmerPaint);
       end;
     end;
@@ -1618,11 +1861,9 @@ begin
   CenterX := Width / 2;
   CenterY := Height / 2 - 20;
 
-  // 1. 绘制空状态矢量箱子图标 (60x60)
   BoxRect := RectF(CenterX - 30, CenterY - 40, CenterX + 30, CenterY + 20);
   FContext.DrawSvgPath(ACanvas, SVG_EMPTY_BOX, BoxRect, $FFCCCCCC);
 
-  // 2. 居中绘制提示文本
   Prompt := FEmptyPrompt;
   if Prompt.IsEmpty then
     Prompt := '暂无相关数据';
@@ -1637,21 +1878,19 @@ procedure TSkVirtualListView.MouseWheel(Shift: TShiftState; WheelDelta: Integer;
 begin
   inherited MouseWheel(Shift, WheelDelta, Handled);
   FLastUserActionTime := TThread.GetTickCount64;
-  // 接入 FAniCalculations 惯性物理模型，实现带平滑阻尼缓动的现代滚轮滚动 (加速为 1.5x，跟手顺滑)
   FAniCalculations.MouseWheel(0, -WheelDelta * 1.5);
   Handled := True;
 end;
 
 procedure TSkVirtualListView.Draw(const ACanvas: ISkCanvas; const ADest: TRectF; const AOpacity: Single);
 var
-  I: Integer;
+  I, StartIdx, EndIdx: Integer;
   CardRect, LoadingRect, HeaderRect, BackToTopRect, FooterRect: TRectF;
   LFont: ISkFont;
   LoadText, RefreshText, TipText: string;
   Baseline, TextW, PullH, ViewTop, ViewBottom: Single;
   FooterH, FooterY, TextLeft, CenterX, LineY: Single;
-  ItemRenderer: ISkCardRenderer;
-  TargetAlpha, BtnCenterX, BtnCenterY: Single;
+  BtnCenterX, BtnCenterY: Single;
   CRec: TAlphaColorRec;
   ArrowPaint, LinePaint: ISkPaint;
 begin
@@ -1659,8 +1898,12 @@ begin
   try
     ACanvas.ClipRect(ADest);
     FContext.ShimmerPhase := ((TThread.GetTickCount64 mod 1200) / 1200.0);
+    if Scene <> nil then
+      FContext.ScreenScale := Max(1.0, Scene.GetSceneScale)
+    else
+      FContext.ScreenScale := 1.0;
 
-    // 1. 绘制顶部“下拉刷新”自绘提示
+    // 1. 顶部“下拉刷新”自绘提示
     if (FScrollY < 0) or FIsRefreshing then
     begin
       PullH := Max(0, -FScrollY);
@@ -1684,49 +1927,48 @@ begin
 
     if (FRenderer = nil) and (FRendererMap.Count = 0) then Exit;
 
-    // 空数据拦截：若处于加载中则绘制呼吸微光骨架屏，若加载完毕无数据则绘制空状态
+    // 2. 空列表分支：仅执行纯绘制，动画由 FAnimationTimer 统一节流驱动
     if FItems.Count = 0 then
     begin
       if FIsLoading then
-      begin
-        DrawSkeleton(ACanvas);
-        FShimmerPhase := FShimmerPhase + 0.035;
-        if FShimmerPhase > 2.0 then
-          FShimmerPhase := FShimmerPhase - 2.0;
-        Redraw;
-      end
+        DrawSkeleton(ACanvas)
       else
         DrawEmptyState(ACanvas);
       Exit;
     end;
 
-    // 5. 遍历 FSlots 槽位进行快速视口裁剪与卡片渲染 (稳定绝对物理锚定，零抖动、零跳跃)
-    if Length(FSlots) <> FItems.Count then
+    // 3. 懒同步布局槽位
+    if FSlotsDirty or (Length(FSlots) <> FItems.Count) then
       UpdateLayout;
 
-    ViewTop := FScrollY;
-    ViewBottom := FScrollY + Height;
+    // 4. O(log n + k) 二分定位可见槽位范围并渲染
+    ViewTop := FScrollY - 80;
+    ViewBottom := FScrollY + Height + 100;
 
-    for I := 0 to Min(High(FSlots), FItems.Count - 1) do
+    if GetVisibleSlotRange(ViewTop, ViewBottom, StartIdx, EndIdx) then
     begin
-      // 增加 300px 安全冗余缓冲，确保双列网格与混排模式下所有可视卡片 100% 完整绘制
-      // 智能视口轻量缓冲：上方预留 80px，下方预留 100px (单帧绘制量缩减 50%)
-      if FSlots[I].Rect.Bottom < (ViewTop - 80) then Continue;
-      if FSlots[I].Rect.Top > (ViewBottom + 100) then Break;
+      for I := StartIdx to EndIdx do
+      begin
+        if FSlots[I].Rect.Bottom < ViewTop then Continue;
 
-      CardRect := RectF(
-        FSlots[I].Rect.Left,
-        FSlots[I].Rect.Top - FScrollY,
-        FSlots[I].Rect.Right,
-        FSlots[I].Rect.Bottom - FScrollY
-      );
+        CardRect := RectF(
+          FSlots[I].Rect.Left,
+          FSlots[I].Rect.Top - FScrollY,
+          FSlots[I].Rect.Right,
+          FSlots[I].Rect.Bottom - FScrollY
+        );
 
-      if (I < FItems.Count) and (FSlots[I].Renderer <> nil) then
-        FSlots[I].Renderer.DrawCard(ACanvas, FContext, FItems[I], CardRect,
-          (FPressedIndex = I), FPressedZoneID);
+        if (I < FItems.Count) and (FSlots[I].Renderer <> nil) then
+          FSlots[I].Renderer.DrawCard(ACanvas, FContext, FItems[I], CardRect,
+            (FPressedIndex = I), FPressedZoneID);
+      end;
     end;
 
-    // 6. 绘制底部加载或无更多数据状态提示
+    // 5. 若本帧绘制触发了图片异步下载且动画表未启用，延迟拉起扫光节流定时器
+    if (not FAnimationTimer.Enabled) and TSkImageCache.HasActiveDownloads then
+      UpdateTimerState;
+
+    // 6. 底部加载/无更多数据提示
     if FIsLoadingMore and (FTotalContentHeight > 0) then
     begin
       LoadingRect := RectF(0, FTotalContentHeight - FScrollY - 34, Width, FTotalContentHeight - FScrollY);
@@ -1753,10 +1995,8 @@ begin
         CenterX := Width / 2;
         TextLeft := Max(0, CenterX - TextW / 2);
 
-        // 居中文案
         ACanvas.DrawSimpleText(TipText, TextLeft, Baseline, LFont, FContext.FillPaint($FFAAAAAA));
 
-        // 左右精致装饰细线
         if Width > (TextW + 80) then
         begin
           LineY := FooterRect.CenterPoint.Y;
@@ -1767,7 +2007,7 @@ begin
       end;
     end;
 
-    // 7. 绘制回到顶部悬浮自绘按钮 (超过 180px 显示，回到顶部时瞬间隐去，绝不残留)
+    // 7. 回到顶部悬浮按钮
     if FEnableBackToTop and (not FIsScrollingToTop) and (FScrollY > 180) then
       FBackToTopAlpha := 1.0
     else
@@ -1780,7 +2020,6 @@ begin
       try
         ACanvas.ClipRect(RectF(0, 0, Width, Height));
 
-        // 7.1 半透明磨砂纯白底托（带微阴影）
         CRec.A := EnsureRange(Round(FBackToTopAlpha * 242), 0, 255);
         if FBackToTopPressed then
         begin
@@ -1792,7 +2031,6 @@ begin
         end;
         FContext.DrawCardBox(ACanvas, BackToTopRect, CRec.Color, BackToTopRect.Width / 2, 0, 0, True);
 
-        // 7.2 居中自绘加粗橙红色向上矢量箭头
         CRec.A := EnsureRange(Round(FBackToTopAlpha * 255), 0, 255);
         CRec.R := 230; CRec.G := 67; CRec.B := 46;
         ArrowPaint := FContext.StrokePaint(CRec.Color, 2.2);

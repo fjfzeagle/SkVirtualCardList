@@ -5,7 +5,7 @@ interface
 uses
   System.SysUtils, System.Types, System.UITypes, System.Classes, System.Math,
   System.Generics.Collections, System.Skia,
-  SkImageCache, SkVirtualList.Core;
+  SkImageCache, SkVirtualList.Core, SkZones;
 
 const
   // =========================================================================
@@ -21,8 +21,8 @@ const
   FONT_SIZE_BADGE        = 9.5;  // 微型胶囊标签 / 极小徽章
   FONT_SIZE_TINY         = 8.5;  // 极小标签 / 紧凑横幅
 
-  // 专属组件热区 Zone ID 标识
-  ZONE_FAVORITE_HEART    = 1001; // 卡片右上角红心收藏图标专属 Zone ID (点击触发取消收藏确认)
+  // 兼容别名：实际热区 ID 已统一收口至 SkZones
+  ZONE_FAVORITE_HEART    = SkZones.ZONE_FAVORITE_HEART;
 
 type
   TUiAlignment = (alLeading, alCenter, alTrailing, alStretch);
@@ -48,6 +48,10 @@ type
     FLayoutBounds: TRectF;
     FFlex: Single;
     FZoneID: Integer;
+    FCachedRoundRect: ISkRoundRect;
+    FCachedRoundRectBounds: TRectF;
+    FCachedRoundRectRadius: Single;
+    function ObtainRoundRect(const ARect: TRectF; const ARadius: Single): ISkRoundRect;
   public
     constructor Create; virtual;
     function Measure(AContext: TSkRenderContext; AMaxWidth, AMaxHeight: Single): TSizeF; virtual; abstract;
@@ -191,6 +195,11 @@ type
     FMaxLines: Integer;
     FWrap: Boolean;
     FCenter: Boolean;
+    FCachedLines: TArray<string>;
+    FCachedWrapWidth: Single;
+    FCachedFontSize: Single;
+    FCachedBold: Boolean;
+    function GetWrappedLines(AContext: TSkRenderContext; const AWidth: Single): TArray<string>;
   public
     constructor Create(const AText: string); reintroduce;
     function Size(const AVal: Single): TTextNode;
@@ -237,13 +246,14 @@ type
     FBadgeFloatOffset: Single;
     FBottomBarText: string;
     FBottomBarBgColor: TAlphaColor;
-    FOwner: TObject;
     FClipWidth: Integer;
     FClipHeight: Integer;
+    FOriginalSize: Boolean;
     FFavoriteHeart: Boolean;
   public
-    constructor Create(const AUrl: string; const AOwner: TObject = nil); reintroduce;
+    constructor Create(const AUrl: string); reintroduce;
     function Clip(const AMaxW, AMaxH: Integer): TImageNode;
+    function OriginalSize(const AVal: Boolean = True): TImageNode;
     function Width(const AVal: Single): TImageNode;
     function Height(const AVal: Single): TImageNode;
     function Size(const W, H: Single): TImageNode;
@@ -301,12 +311,16 @@ type
     FBadgePaddingH: Single;
     FBottomBarText: string;
     FBottomBarBgColor: TAlphaColor;
-    FOwner: TObject;
+    FClipWidth: Integer;
+    FClipHeight: Integer;
+    FOriginalSize: Boolean;
     FShowIndicator: Boolean;
     FAutoCruise: Boolean;
   public
-    constructor Create(const AImages: array of string; const AOwner: TObject = nil); reintroduce; overload;
-    constructor Create(const AImages: TArray<string>; const AOwner: TObject = nil); reintroduce; overload;
+    constructor Create(const AImages: array of string); reintroduce; overload;
+    constructor Create(const AImages: TArray<string>); reintroduce; overload;
+    function Clip(const AMaxW, AMaxH: Integer): TCarouselNode;
+    function OriginalSize(const AVal: Boolean = True): TCarouselNode;
     function Width(const AVal: Single): TCarouselNode;
     function Height(const AVal: Single): TCarouselNode;
     function Size(const W, H: Single): TCarouselNode;
@@ -436,9 +450,12 @@ function VStack: TVStack;
 function Box: TBoxNode;
 function Spacer(const W: Single = 0; const H: Single = 0): TSpacerNode;
 function SkText(const AText: string): TTextNode;
-function AsyncImage(const AUrl: string; const AOwner: TObject = nil): TImageNode;
-function Carousel(const AImages: array of string; const AOwner: TObject = nil): TCarouselNode; overload;
-function Carousel(const AImages: TArray<string>; const AOwner: TObject = nil): TCarouselNode; overload;
+function AsyncImage(const AUrl: string): TImageNode; overload;
+function AsyncImage(const AUrl: string; const AOwner: TObject): TImageNode; overload; deprecated 'AOwner 参数已废弃，上下文自动管理订阅生命周期';
+function Carousel(const AImages: array of string): TCarouselNode; overload;
+function Carousel(const AImages: array of string; const AOwner: TObject): TCarouselNode; overload; deprecated 'AOwner 参数已废弃，上下文自动管理订阅生命周期';
+function Carousel(const AImages: TArray<string>): TCarouselNode; overload;
+function Carousel(const AImages: TArray<string>; const AOwner: TObject): TCarouselNode; overload; deprecated 'AOwner 参数已废弃，上下文自动管理订阅生命周期';
 function SkSvg(const ASvgPath: string): TSvgNode;
 function SkCircle(const ARadius: Single): TCircleNode;
 function SkBadge(const AText: string): TBadgeNode;
@@ -476,7 +493,7 @@ begin
 
     // 绘制浅灰色相框边框
     IconPaint := AContext.StrokePaint($FFCBD0D8, 1.5);
-    ACanvas.DrawRoundRect(TSkRoundRect.Create(BoxRect, 3, 3), IconPaint);
+    ACanvas.DrawRoundRect(BoxRect, 3, 3, IconPaint);
 
     // 绘制破损断网斜线与警告小圆点
     ACanvas.DrawLine(PointF(BoxRect.Left + 5, BoxRect.Bottom - 4), PointF(BoxRect.Right - 5, BoxRect.Top + 4), IconPaint);
@@ -551,19 +568,62 @@ begin
   Result := TTextNode.Create(AText);
 end;
 
+procedure ResolveTargetClipSize(AContext: TSkRenderContext; const ABounds: TRectF;
+  const AExplicitW, AExplicitH: Integer; const AOriginalSize: Boolean;
+  out ATargetW, ATargetH: Integer);
+var
+  Scale: Single;
+begin
+  if AOriginalSize then
+  begin
+    ATargetW := 0;
+    ATargetH := 0;
+    Exit;
+  end;
+  if (AExplicitW > 0) and (AExplicitH > 0) then
+  begin
+    ATargetW := AExplicitW;
+    ATargetH := AExplicitH;
+    Exit;
+  end;
+
+  Scale := 1.0;
+  if AContext <> nil then
+    Scale := Max(1.0, AContext.ScreenScale);
+
+  // 向上对齐 16px，避免浮点微差造成 L1 缓存碎片
+  ATargetW := ((Ceil(Max(1, ABounds.Width * Scale)) + 15) div 16) * 16;
+  ATargetH := ((Ceil(Max(1, ABounds.Height * Scale)) + 15) div 16) * 16;
+end;
+
+function AsyncImage(const AUrl: string): TImageNode;
+begin
+  Result := TImageNode.Create(AUrl);
+end;
+
 function AsyncImage(const AUrl: string; const AOwner: TObject): TImageNode;
 begin
-  Result := TImageNode.Create(AUrl, AOwner);
+  Result := TImageNode.Create(AUrl);
+end;
+
+function Carousel(const AImages: array of string): TCarouselNode;
+begin
+  Result := TCarouselNode.Create(AImages);
 end;
 
 function Carousel(const AImages: array of string; const AOwner: TObject): TCarouselNode;
 begin
-  Result := TCarouselNode.Create(AImages, AOwner);
+  Result := TCarouselNode.Create(AImages);
+end;
+
+function Carousel(const AImages: TArray<string>): TCarouselNode;
+begin
+  Result := TCarouselNode.Create(AImages);
 end;
 
 function Carousel(const AImages: TArray<string>; const AOwner: TObject): TCarouselNode;
 begin
-  Result := TCarouselNode.Create(AImages, AOwner);
+  Result := TCarouselNode.Create(AImages);
 end;
 
 function SkSvg(const ASvgPath: string): TSvgNode;
@@ -589,7 +649,26 @@ begin
   FDesiredSize := TSizeF.Create(0, 0);
   FLayoutBounds := TRectF.Empty;
   FFlex := 0;
-  FZoneID := 0;
+  FZoneID := ZONE_NONE;
+  FCachedRoundRect := nil;
+  FCachedRoundRectBounds := TRectF.Empty;
+  FCachedRoundRectRadius := -1;
+end;
+
+function TUiNode.ObtainRoundRect(const ARect: TRectF; const ARadius: Single): ISkRoundRect;
+begin
+  if (FCachedRoundRect = nil) or
+     (not SameValue(FCachedRoundRectRadius, ARadius, 0.01)) or
+     (not SameValue(FCachedRoundRectBounds.Left, ARect.Left, 0.01)) or
+     (not SameValue(FCachedRoundRectBounds.Top, ARect.Top, 0.01)) or
+     (not SameValue(FCachedRoundRectBounds.Right, ARect.Right, 0.01)) or
+     (not SameValue(FCachedRoundRectBounds.Bottom, ARect.Bottom, 0.01)) then
+  begin
+    FCachedRoundRectBounds := ARect;
+    FCachedRoundRectRadius := ARadius;
+    FCachedRoundRect := TSkRoundRect.Create(ARect, ARadius, ARadius);
+  end;
+  Result := FCachedRoundRect;
 end;
 
 function TUiNode.GetDesiredSize: TSizeF;
@@ -626,15 +705,15 @@ end;
 
 function TUiNode.HitTest(const APoint: TPointF): Integer;
 begin
-  if (FZoneID <> 0) and FLayoutBounds.Contains(APoint) then
+  if (FZoneID <> ZONE_NONE) and FLayoutBounds.Contains(APoint) then
     Result := FZoneID
   else
-    Result := 0;
+    Result := ZONE_NONE;
 end;
 
 function TUiNode.FindZone(const AZoneID: Integer; out ABounds: TRectF; out ARadius: Single): Boolean;
 begin
-  if (FZoneID <> 0) and (FZoneID = AZoneID) then
+  if (FZoneID <> ZONE_NONE) and (FZoneID = AZoneID) then
   begin
     ABounds := FLayoutBounds;
     ARadius := 0;
@@ -919,21 +998,21 @@ function THStack.HitTest(const APoint: TPointF): Integer;
 var
   I, Z: Integer;
 begin
-  Result := 0;
+  Result := ZONE_NONE;
   if not FLayoutBounds.Contains(APoint) then Exit;
   for I := FChildren.Count - 1 downto 0 do
   begin
     Z := FChildren[I].HitTest(APoint);
-    if Z <> 0 then Exit(Z);
+    if Z <> ZONE_NONE then Exit(Z);
   end;
-  if FZoneID <> 0 then Result := FZoneID;
+  if FZoneID <> ZONE_NONE then Result := FZoneID;
 end;
 
 function THStack.FindZone(const AZoneID: Integer; out ABounds: TRectF; out ARadius: Single): Boolean;
 var
   Child: IUiNode;
 begin
-  if (FZoneID <> 0) and (FZoneID = AZoneID) then
+  if (FZoneID <> ZONE_NONE) and (FZoneID = AZoneID) then
   begin
     ABounds := FLayoutBounds;
     ARadius := 0;
@@ -1147,21 +1226,21 @@ function TVStack.HitTest(const APoint: TPointF): Integer;
 var
   I, Z: Integer;
 begin
-  Result := 0;
+  Result := ZONE_NONE;
   if not FLayoutBounds.Contains(APoint) then Exit;
   for I := FChildren.Count - 1 downto 0 do
   begin
     Z := FChildren[I].HitTest(APoint);
-    if Z <> 0 then Exit(Z);
+    if Z <> ZONE_NONE then Exit(Z);
   end;
-  if FZoneID <> 0 then Result := FZoneID;
+  if FZoneID <> ZONE_NONE then Result := FZoneID;
 end;
 
 function TVStack.FindZone(const AZoneID: Integer; out ABounds: TRectF; out ARadius: Single): Boolean;
 var
   Child: IUiNode;
 begin
-  if (FZoneID <> 0) and (FZoneID = AZoneID) then
+  if (FZoneID <> ZONE_NONE) and (FZoneID = AZoneID) then
   begin
     ABounds := FLayoutBounds;
     ARadius := 0;
@@ -1349,20 +1428,20 @@ end;
 
 function TBoxNode.HitTest(const APoint: TPointF): Integer;
 begin
-  Result := 0;
+  Result := ZONE_NONE;
   if not FLayoutBounds.Contains(APoint) then Exit;
   if FChild <> nil then
   begin
     Result := FChild.HitTest(APoint);
-    if Result <> 0 then Exit;
+    if Result <> ZONE_NONE then Exit;
   end;
-  if FZoneID <> 0 then
+  if FZoneID <> ZONE_NONE then
     Result := FZoneID;
 end;
 
 function TBoxNode.FindZone(const AZoneID: Integer; out ABounds: TRectF; out ARadius: Single): Boolean;
 begin
-  if (FZoneID <> 0) and (FZoneID = AZoneID) then
+  if (FZoneID <> ZONE_NONE) and (FZoneID = AZoneID) then
   begin
     ABounds := FLayoutBounds;
     ARadius := FCornerRadius;
@@ -1429,56 +1508,99 @@ begin
   FMaxLines := 0; // 0 表示不限行数；不换行时按单行省略
   FWrap := False;
   FCenter := False;
+  FCachedLines := nil;
+  FCachedWrapWidth := -1;
+  FCachedFontSize := -1;
+  FCachedBold := False;
 end;
 
 function SplitTextLines(const AText: string; const AFont: ISkFont; const AMaxWidth: Single): TArray<string>;
 var
   Lines: TList<string>;
-  CurLine: string;
-  CurW, ChW: Single;
-  I: Integer;
-  Ch: Char;
+  CleanText, Para, SubStr: string;
+  RawParas: TArray<string>;
+  PIdx, StartPos, TotalLen, LowLen, HighLen, MidLen, BestLen, SpacePos: Integer;
 begin
-  if (AText.IsEmpty) or (AMaxWidth <= 0) then
+  if AText.IsEmpty or (AMaxWidth <= 0) then
   begin
     SetLength(Result, 1);
     Result[0] := AText;
     Exit;
   end;
 
+  // 单行无换行符快速路径：1 次 MeasureText 直接结束
+  if (Pos(#10, AText) = 0) and (Pos(#13, AText) = 0) and (AFont.MeasureText(AText) <= AMaxWidth) then
+  begin
+    SetLength(Result, 1);
+    Result[0] := AText;
+    Exit;
+  end;
+
+  CleanText := StringReplace(AText, #13, '', [rfReplaceAll]);
+  RawParas := CleanText.Split([#10]);
   Lines := TList<string>.Create;
   try
-    CurLine := '';
-    CurW := 0;
-    for I := 1 to Length(AText) do
+    for PIdx := 0 to High(RawParas) do
     begin
-      Ch := AText[I];
-      if Ch = #10 then
+      Para := RawParas[PIdx];
+      if Para.IsEmpty then
       begin
-        Lines.Add(CurLine);
-        CurLine := '';
-        CurW := 0;
+        Lines.Add('');
         Continue;
-      end
-      else if Ch = #13 then
-        Continue;
+      end;
 
-      ChW := AFont.MeasureText(Ch);
-      if (CurW + ChW > AMaxWidth) and (CurLine <> '') then
+      TotalLen := Length(Para);
+      StartPos := 1;
+      while StartPos <= TotalLen do
       begin
-        Lines.Add(CurLine);
-        CurLine := Ch;
-        CurW := ChW;
-      end
-      else
-      begin
-        CurLine := CurLine + Ch;
-        CurW := CurW + ChW;
+        SubStr := Copy(Para, StartPos, TotalLen - StartPos + 1);
+        if AFont.MeasureText(SubStr) <= AMaxWidth then
+        begin
+          Lines.Add(SubStr);
+          Break;
+        end;
+
+        // 二分查找当前起点下能容纳的最大子串长度，替代逐字符 MeasureText
+        LowLen := 1;
+        HighLen := TotalLen - StartPos + 1;
+        BestLen := 1;
+        while LowLen <= HighLen do
+        begin
+          MidLen := (LowLen + HighLen) div 2;
+          SubStr := Copy(Para, StartPos, MidLen);
+          if AFont.MeasureText(SubStr) <= AMaxWidth then
+          begin
+            BestLen := MidLen;
+            LowLen := MidLen + 1;
+          end
+          else
+            HighLen := MidLen - 1;
+        end;
+
+        // 英文单词边界友好回退：避免从单词中间截断
+        if (StartPos + BestLen <= TotalLen) and (BestLen > 1) and
+           (Para[StartPos + BestLen - 1] > ' ') and (Para[StartPos + BestLen - 1] <= '~') and
+           (Para[StartPos + BestLen] > ' ') and (Para[StartPos + BestLen] <= '~') then
+        begin
+          SpacePos := BestLen;
+          while (SpacePos > 1) and (Para[StartPos + SpacePos - 1] <> ' ') do
+            Dec(SpacePos);
+          if SpacePos > (BestLen div 2) then
+            BestLen := SpacePos;
+        end;
+
+        Lines.Add(Copy(Para, StartPos, BestLen));
+        Inc(StartPos, BestLen);
       end;
     end;
-    if CurLine <> '' then
-      Lines.Add(CurLine);
-    Result := Lines.ToArray;
+
+    if Lines.Count = 0 then
+    begin
+      SetLength(Result, 1);
+      Result[0] := '';
+    end
+    else
+      Result := Lines.ToArray;
   finally
     Lines.Free;
   end;
@@ -1571,6 +1693,24 @@ begin
   Result := Self;
 end;
 
+function TTextNode.GetWrappedLines(AContext: TSkRenderContext; const AWidth: Single): TArray<string>;
+var
+  LFont: ISkFont;
+begin
+  if (Length(FCachedLines) = 0) or
+     (not SameValue(FCachedWrapWidth, AWidth, 0.5)) or
+     (not SameValue(FCachedFontSize, FFontSize, 0.01)) or
+     (FCachedBold <> FBold) then
+  begin
+    LFont := AContext.Font(FFontSize, FBold);
+    FCachedLines := SplitTextLines(FText, LFont, AWidth);
+    FCachedWrapWidth := AWidth;
+    FCachedFontSize := FFontSize;
+    FCachedBold := FBold;
+  end;
+  Result := FCachedLines;
+end;
+
 function TTextNode.Measure(AContext: TSkRenderContext; AMaxWidth, AMaxHeight: Single): TSizeF;
 var
   LFont: ISkFont;
@@ -1586,7 +1726,7 @@ begin
   end
   else
   begin
-    Lines := SplitTextLines(FText, LFont, AMaxWidth);
+    Lines := GetWrappedLines(AContext, AMaxWidth);
     if FMaxLines > 0 then
       FDesiredSize := TSizeF.Create(AMaxWidth, Max(1, Min(FMaxLines, Length(Lines))) * SingleLineH)
     else
@@ -1633,7 +1773,7 @@ begin
   end
   else
   begin
-    Lines := SplitTextLines(FText, LFont, FLayoutBounds.Width);
+    Lines := GetWrappedLines(AContext, FLayoutBounds.Width);
     LineCount := Length(Lines);
     if FMaxLines > 0 then
       LineCount := Min(LineCount, FMaxLines);
@@ -1659,13 +1799,38 @@ begin
   end;
 end;
 
+procedure DrawCoverImage(const ACanvas: ISkCanvas; const AImg: ISkImage; const ADestRect: TRectF);
+var
+  SrcW, SrcH, DstW, DstH, Scale, CropW, CropH: Single;
+  SrcRect: TRectF;
+begin
+  SrcW := AImg.Width;
+  SrcH := AImg.Height;
+  DstW := ADestRect.Width;
+  DstH := ADestRect.Height;
+  if (SrcW > 0) and (SrcH > 0) and (DstW > 0) and (DstH > 0) then
+  begin
+    Scale := Max(DstW / SrcW, DstH / SrcH);
+    CropW := DstW / Scale;
+    CropH := DstH / Scale;
+    SrcRect := RectF(
+      Max(0, (SrcW - CropW) / 2),
+      Max(0, (SrcH - CropH) / 2),
+      Min(SrcW, (SrcW + CropW) / 2),
+      Min(SrcH, (SrcH + CropH) / 2)
+    );
+    ACanvas.DrawImageRect(AImg, SrcRect, ADestRect);
+  end
+  else
+    ACanvas.DrawImageRect(AImg, ADestRect);
+end;
+
 { TImageNode }
 
-constructor TImageNode.Create(const AUrl: string; const AOwner: TObject);
+constructor TImageNode.Create(const AUrl: string);
 begin
   inherited Create;
   FUrl := AUrl;
-  FOwner := AOwner;
   FWidth := 0; // 默认 0，表示自适应撑满父容器分配宽度
   FHeight := 100;
   FFillWidth := True;
@@ -1687,8 +1852,9 @@ begin
   FBadgePaddingH := 5;
   FBadgeFloating := False;
   FBadgeFloatOffset := 4;
-  FClipWidth := 0;  // 默认 0：保持原始完整尺寸，绝不模糊！
-  FClipHeight := 0; // 默认 0：仅在显式调用 Clip(W, H) 时才在下载解码前指定裁剪
+  FClipWidth := 0;
+  FClipHeight := 0;
+  FOriginalSize := False;
   FFavoriteHeart := False;
 end;
 
@@ -1702,6 +1868,13 @@ function TImageNode.Clip(const AMaxW, AMaxH: Integer): TImageNode;
 begin
   FClipWidth := AMaxW;
   FClipHeight := AMaxH;
+  FOriginalSize := (AMaxW <= 0) or (AMaxH <= 0);
+  Result := Self;
+end;
+
+function TImageNode.OriginalSize(const AVal: Boolean): TImageNode;
+begin
+  FOriginalSize := AVal;
   Result := Self;
 end;
 
@@ -1915,61 +2088,56 @@ procedure TImageNode.Draw(const ACanvas: ISkCanvas; AContext: TSkRenderContext);
 var
   LImg: ISkImage;
   LImgState: TSkImageState;
-  RRect: TSkRoundRect;
   LRadii: TSkRoundRectRadii;
   LFont: ISkFont;
   Baseline, TextW, TextX: Single;
   TagW, TagH: Single;
-  TagRect, BarRect, SrcRect: TRectF;
+  TagRect, BarRect: TRectF;
   HeartCenter: TPointF;
   HeartBounds: TRectF;
-  SrcW, SrcH, DstW, DstH, Scale, CropW, CropH: Single;
+  TargetW, TargetH: Integer;
+  SubToken: UInt64;
+  NeedRedrawProc: TProc;
 begin
   if (FLayoutBounds.Width <= 0) or (FLayoutBounds.Height <= 0) then Exit;
 
-  // 1. 尝试从二级缓存加载，并获取三态生命周期 (按指定的 FClipWidth, FClipHeight 加载或保持原图)
-  LImg := TSkImageCache.GetImageEx(FUrl, AContext, AContext.OnNeedRedraw, LImgState, FClipWidth, FClipHeight);
+  ResolveTargetClipSize(AContext, FLayoutBounds, FClipWidth, FClipHeight, FOriginalSize, TargetW, TargetH);
+  if AContext <> nil then
+  begin
+    SubToken := AContext.SubscriberToken;
+    NeedRedrawProc := AContext.OnNeedRedraw;
+  end
+  else
+  begin
+    SubToken := TSkImageCache.ANONYMOUS_SUBSCRIBER_TOKEN;
+    NeedRedrawProc := nil;
+  end;
+
+  LImg := TSkImageCache.GetImageByTokenEx(FUrl, SubToken, NeedRedrawProc, LImgState, TargetW, TargetH);
 
   ACanvas.Save;
   try
     if (FImgRadiusTL > 0) or (FImgRadiusTR > 0) or (FImgRadiusBR > 0) or (FImgRadiusBL > 0) then
     begin
-      FillChar(LRadii, SizeOf(LRadii), 0);
-      LRadii[TSkRoundRectCorner.UpperLeft]  := PointF(FImgRadiusTL, FImgRadiusTL);
-      LRadii[TSkRoundRectCorner.UpperRight] := PointF(FImgRadiusTR, FImgRadiusTR);
-      LRadii[TSkRoundRectCorner.LowerRight] := PointF(FImgRadiusBR, FImgRadiusBR);
-      LRadii[TSkRoundRectCorner.LowerLeft]  := PointF(FImgRadiusBL, FImgRadiusBL);
-      ACanvas.ClipRoundRect(TSkRoundRect.Create(FLayoutBounds, LRadii), TSkClipOp.Intersect, True);
+      if SameValue(FImgRadiusTL, FImgRadiusTR, 0.01) and
+         SameValue(FImgRadiusTL, FImgRadiusBR, 0.01) and
+         SameValue(FImgRadiusTL, FImgRadiusBL, 0.01) then
+        ACanvas.ClipRoundRect(ObtainRoundRect(FLayoutBounds, FImgRadiusTL), TSkClipOp.Intersect, True)
+      else
+      begin
+        FillChar(LRadii, SizeOf(LRadii), 0);
+        LRadii[TSkRoundRectCorner.UpperLeft]  := PointF(FImgRadiusTL, FImgRadiusTL);
+        LRadii[TSkRoundRectCorner.UpperRight] := PointF(FImgRadiusTR, FImgRadiusTR);
+        LRadii[TSkRoundRectCorner.LowerRight] := PointF(FImgRadiusBR, FImgRadiusBR);
+        LRadii[TSkRoundRectCorner.LowerLeft]  := PointF(FImgRadiusBL, FImgRadiusBL);
+        ACanvas.ClipRoundRect(TSkRoundRect.Create(FLayoutBounds, LRadii), TSkClipOp.Intersect, True);
+      end;
     end
     else if FCornerRadius > 0 then
-    begin
-      RRect := TSkRoundRect.Create(FLayoutBounds, FCornerRadius, FCornerRadius);
-      ACanvas.ClipRoundRect(RRect, TSkClipOp.Intersect, True);
-    end;
+      ACanvas.ClipRoundRect(ObtainRoundRect(FLayoutBounds, FCornerRadius), TSkClipOp.Intersect, True);
 
     if LImg <> nil then
-    begin
-      // 居中等比撑满裁剪（Cover / Center Crop），消除拉伸走样变形
-      SrcW := LImg.Width;
-      SrcH := LImg.Height;
-      DstW := FLayoutBounds.Width;
-      DstH := FLayoutBounds.Height;
-      if (SrcW > 0) and (SrcH > 0) and (DstW > 0) and (DstH > 0) then
-      begin
-        Scale := Max(DstW / SrcW, DstH / SrcH);
-        CropW := DstW / Scale;
-        CropH := DstH / Scale;
-        SrcRect := RectF(
-          Max(0, (SrcW - CropW) / 2),
-          Max(0, (SrcH - CropH) / 2),
-          Min(SrcW, (SrcW + CropW) / 2),
-          Min(SrcH, (SrcH + CropH) / 2)
-        );
-        ACanvas.DrawImageRect(LImg, SrcRect, FLayoutBounds);
-      end
-      else
-        ACanvas.DrawImageRect(LImg, FLayoutBounds);
-    end
+      DrawCoverImage(ACanvas, LImg, FLayoutBounds)
     else
       DrawImagePlaceholderOrFallback(ACanvas, AContext, FLayoutBounds, LImgState, FPlaceholderColor);
 
@@ -2055,7 +2223,7 @@ end;
 
 { TCarouselNode }
 
-constructor TCarouselNode.Create(const AImages: array of string; const AOwner: TObject);
+constructor TCarouselNode.Create(const AImages: array of string);
 var
   I: Integer;
 begin
@@ -2063,7 +2231,6 @@ begin
   SetLength(FImages, Length(AImages));
   for I := 0 to High(AImages) do
     FImages[I] := AImages[I];
-  FOwner := AOwner;
   FActiveIndex := 0;
   FScrollOffset := 0;
   FWidth := 0;
@@ -2080,11 +2247,14 @@ begin
   FBadgePaddingH := 5;
   FBottomBarText := '';
   FBottomBarBgColor := $B0202022;
+  FClipWidth := 0;
+  FClipHeight := 0;
+  FOriginalSize := False;
   FShowIndicator := True;
   FAutoCruise := True;
 end;
 
-constructor TCarouselNode.Create(const AImages: TArray<string>; const AOwner: TObject);
+constructor TCarouselNode.Create(const AImages: TArray<string>);
 var
   I: Integer;
 begin
@@ -2092,7 +2262,6 @@ begin
   SetLength(FImages, Length(AImages));
   for I := 0 to High(AImages) do
     FImages[I] := AImages[I];
-  FOwner := AOwner;
   FActiveIndex := 0;
   FScrollOffset := 0;
   FWidth := 0;
@@ -2109,8 +2278,25 @@ begin
   FBadgePaddingH := 5;
   FBottomBarText := '';
   FBottomBarBgColor := $B0202022;
+  FClipWidth := 0;
+  FClipHeight := 0;
+  FOriginalSize := False;
   FShowIndicator := True;
   FAutoCruise := True;
+end;
+
+function TCarouselNode.Clip(const AMaxW, AMaxH: Integer): TCarouselNode;
+begin
+  FClipWidth := AMaxW;
+  FClipHeight := AMaxH;
+  FOriginalSize := (AMaxW <= 0) or (AMaxH <= 0);
+  Result := Self;
+end;
+
+function TCarouselNode.OriginalSize(const AVal: Boolean): TCarouselNode;
+begin
+  FOriginalSize := AVal;
+  Result := Self;
 end;
 
 function TCarouselNode.AutoCruise(const AVal: Boolean): TCarouselNode;
@@ -2210,42 +2396,49 @@ end;
 
 procedure TCarouselNode.Draw(const ACanvas: ISkCanvas; AContext: TSkRenderContext);
 var
-  I, ImageIndex, SafeActiveIndex: Integer;
-  ImgW, ImgH, BaseOffsetX, CurLeft, CurRight: Single;
-  CurImgRect, SrcRect, TagRect, BarRect: TRectF;
+  I, ImageIndex, SafeActiveIndex, TargetW, TargetH: Integer;
+  ImgW, BaseOffsetX, CurLeft, CurRight: Single;
+  CurImgRect, TagRect, BarRect: TRectF;
   LImg: ISkImage;
   LImgState: TSkImageState;
-  RRect: TSkRoundRect;
   LRadii: TSkRoundRectRadii;
   LFont: ISkFont;
   Baseline, TextW, TextX, TagW, TagH: Single;
-  SrcW, SrcH, DstW, DstH, Scale, CropW, CropH: Single;
   PodW, PodH, PodY, CurItemX, ItemY, ActiveW, InactiveW, ItemGap, PadX: Single;
   PodRect, ItemRect: TRectF;
+  SubToken: UInt64;
+  NeedRedrawProc: TProc;
 begin
   if (FLayoutBounds.Width <= 0) or (FLayoutBounds.Height <= 0) then Exit;
   if Length(FImages) = 0 then Exit;
 
   ImgW := FLayoutBounds.Width;
-  ImgH := FLayoutBounds.Height;
+  ResolveTargetClipSize(AContext, FLayoutBounds, FClipWidth, FClipHeight, FOriginalSize, TargetW, TargetH);
+  if AContext <> nil then
+  begin
+    SubToken := AContext.SubscriberToken;
+    NeedRedrawProc := AContext.OnNeedRedraw;
+  end
+  else
+  begin
+    SubToken := TSkImageCache.ANONYMOUS_SUBSCRIBER_TOKEN;
+    NeedRedrawProc := nil;
+  end;
 
   ACanvas.Save;
   try
-    // 1. 裁剪外层圆角
+    // 1. 裁剪外层圆角（复用基类缓存对象，避免逐帧创建）
     if FCornerRadius > 0 then
-    begin
-      RRect := TSkRoundRect.Create(FLayoutBounds, FCornerRadius, FCornerRadius);
-      ACanvas.ClipRoundRect(RRect, TSkClipOp.Intersect, True);
-    end;
+      ACanvas.ClipRoundRect(ObtainRoundRect(FLayoutBounds, FCornerRadius), TSkClipOp.Intersect, True);
 
-    // 2. 计算基准 X 偏移量 (安全防御：索引必须收敛在有效边界 [0 .. High(FImages)] 内，杜绝越界偏出视口致白屏)
+    // 2. 计算基准 X 偏移量
     SafeActiveIndex := EnsureRange(FActiveIndex, 0, Max(0, High(FImages)));
     if Length(FImages) = 1 then
       BaseOffsetX := 0
     else
       BaseOffsetX := EnsureRange(FScrollOffset, -ImgW, ImgW);
 
-    // 3. 仅绘制当前图及循环相邻图（-1, 0, 1），首尾循环平滑衔接
+    // 3. 仅绘制当前图及循环相邻图（-1, 0, 1）
     for I := -1 to 1 do
     begin
       if (Length(FImages) = 1) and (I <> 0) then Continue;
@@ -2256,43 +2449,23 @@ begin
       if (CurRight > FLayoutBounds.Left) and (CurLeft < FLayoutBounds.Right) then
       begin
         CurImgRect := RectF(CurLeft, FLayoutBounds.Top, CurRight, FLayoutBounds.Bottom);
-        LImg := TSkImageCache.GetImageEx(FImages[ImageIndex], AContext, AContext.OnNeedRedraw, LImgState);
+        LImg := TSkImageCache.GetImageByTokenEx(FImages[ImageIndex], SubToken, NeedRedrawProc, LImgState, TargetW, TargetH);
 
         if LImg <> nil then
-        begin
-          SrcW := LImg.Width;
-          SrcH := LImg.Height;
-          DstW := CurImgRect.Width;
-          DstH := CurImgRect.Height;
-          if (SrcW > 0) and (SrcH > 0) and (DstW > 0) and (DstH > 0) then
-          begin
-            Scale := Max(DstW / SrcW, DstH / SrcH);
-            CropW := DstW / Scale;
-            CropH := DstH / Scale;
-            SrcRect := RectF(
-              Max(0, (SrcW - CropW) / 2),
-              Max(0, (SrcH - CropH) / 2),
-              Min(SrcW, (SrcW + CropW) / 2),
-              Min(SrcH, (SrcH + CropH) / 2)
-            );
-            ACanvas.DrawImageRect(LImg, SrcRect, CurImgRect);
-          end
-          else
-            ACanvas.DrawImageRect(LImg, CurImgRect);
-        end
+          DrawCoverImage(ACanvas, LImg, CurImgRect)
         else
           DrawImagePlaceholderOrFallback(ACanvas, AContext, CurImgRect, LImgState, FPlaceholderColor);
       end;
     end;
 
-    // 3.1 预热加载相邻下一张轮播图片，保障自动巡航与手势滑切时 0 延迟、0 白屏
+    // 3.1 预热加载相邻下一张轮播图片（携带一致目标尺寸与 Token）
     if Length(FImages) > 1 then
     begin
-      TSkImageCache.GetImage(FImages[(SafeActiveIndex + 1) mod Length(FImages)],
-        AContext, AContext.OnNeedRedraw);
+      TSkImageCache.GetImageByToken(FImages[(SafeActiveIndex + 1) mod Length(FImages)],
+        SubToken, NeedRedrawProc, TargetW, TargetH);
     end;
 
-    // 4. 底部现代胶囊分页指示器 (半透明黑底胶囊 + 灵动亮白长条)
+    // 4. 底部现代胶囊分页指示器（直绘圆角矩形，0 堆分配）
     if FShowIndicator and (Length(FImages) > 1) then
     begin
       ActiveW := 9.0;
@@ -2301,7 +2474,6 @@ begin
       PadX := 5.0;
       PodH := 9.5;
 
-      // 内部项目总宽度：1 个长条 + (N-1) 个圆点 + (N-1) 个间距
       PodW := ActiveW + (Length(FImages) - 1) * (InactiveW + ItemGap) + (PadX * 2);
 
       if not FBottomBarText.IsEmpty then
@@ -2316,11 +2488,8 @@ begin
         PodY + PodH
       );
 
-      // 4.1 绘制半透明黑底胶囊底托（消除任何背景浅色图片干扰）
-      ACanvas.DrawRoundRect(TSkRoundRect.Create(PodRect, PodH / 2, PodH / 2),
-        AContext.FillPaint($59000000));
+      ACanvas.DrawRoundRect(PodRect, PodH / 2, PodH / 2, AContext.FillPaint($59000000));
 
-      // 4.2 依次排布指示条与小圆点
       CurItemX := PodRect.Left + PadX;
       ItemY := PodRect.Top + (PodH - InactiveW) / 2;
 
@@ -2329,15 +2498,13 @@ begin
         if I = SafeActiveIndex then
         begin
           ItemRect := RectF(CurItemX, ItemY, CurItemX + ActiveW, ItemY + InactiveW);
-          ACanvas.DrawRoundRect(TSkRoundRect.Create(ItemRect, InactiveW / 2, InactiveW / 2),
-            AContext.FillPaint(TAlphaColors.White));
+          ACanvas.DrawRoundRect(ItemRect, InactiveW / 2, InactiveW / 2, AContext.FillPaint(TAlphaColors.White));
           CurItemX := CurItemX + ActiveW + ItemGap;
         end
         else
         begin
           ItemRect := RectF(CurItemX, ItemY, CurItemX + InactiveW, ItemY + InactiveW);
-          ACanvas.DrawRoundRect(TSkRoundRect.Create(ItemRect, InactiveW / 2, InactiveW / 2),
-            AContext.FillPaint($8CFFFFFF));
+          ACanvas.DrawRoundRect(ItemRect, InactiveW / 2, InactiveW / 2, AContext.FillPaint($8CFFFFFF));
           CurItemX := CurItemX + InactiveW + ItemGap;
         end;
       end;
@@ -2547,17 +2714,15 @@ end;
 
 procedure TBadgeNode.Draw(const ACanvas: ISkCanvas; AContext: TSkRenderContext);
 var
-  RRect: TSkRoundRect;
   LFont: ISkFont;
   BaselineY: Single;
 begin
   if FLayoutBounds.Width <= 0 then Exit;
 
-  RRect := TSkRoundRect.Create(FLayoutBounds, FCornerRadius, FCornerRadius);
   if FFillColor <> 0 then
-    ACanvas.DrawRoundRect(RRect, AContext.FillPaint(FFillColor));
+    ACanvas.DrawRoundRect(FLayoutBounds, FCornerRadius, FCornerRadius, AContext.FillPaint(FFillColor));
   if (FStrokeColor <> 0) and (FStrokeWidth > 0) then
-    ACanvas.DrawRoundRect(RRect, AContext.StrokePaint(FStrokeColor, FStrokeWidth));
+    ACanvas.DrawRoundRect(FLayoutBounds, FCornerRadius, FCornerRadius, AContext.StrokePaint(FStrokeColor, FStrokeWidth));
 
   LFont := AContext.Font(FFontSize, False);
   BaselineY := AContext.GetCenterBaseline(LFont, FLayoutBounds);
@@ -2607,7 +2772,6 @@ var
   CalcH: Single;
 begin
   Result := FItemHeight;
-  // 自动化自适应高度引擎：开启 AutoFitHeight 后，基类自动完成度量、排版与缓存，彻底消除业务层样板代码
   if FAutoFitHeight and (AItem <> nil) and (AContext <> nil) then
   begin
     if not FCache.TryGetValue(AItem, LayoutCache) or (LayoutCache.Node = nil) or
@@ -2618,7 +2782,6 @@ begin
       begin
         Desired := LayoutCache.Node.Measure(AContext, AColWidth, 10000);
         CalcH := Max(FItemHeight, Ceil(Desired.cy + FExtraPaddingBottom));
-        // 关键：度量后立即执行局部 Layout，确保所有子节点拥有正确的 Bounds
         LayoutCache.Node.Layout(RectF(0, 0, AColWidth, CalcH));
         LayoutCache.Width := AColWidth;
         LayoutCache.Height := CalcH;
@@ -2635,12 +2798,17 @@ function TDeclarativeCardRenderer.HitTestCard(AItem: TObject; const ARect: TRect
 var
   LayoutCache: TCachedLayout;
   LocalPt: TPointF;
+  Z: Integer;
 begin
-  Result := 0;
+  Result := ZONE_NONE;
+  if not ARect.Contains(APoint) then Exit;
+  Result := ZONE_CARD_MAIN;
   if (AItem <> nil) and FCache.TryGetValue(AItem, LayoutCache) and (LayoutCache.Node <> nil) then
   begin
     LocalPt := PointF(APoint.X - ARect.Left, APoint.Y - ARect.Top);
-    Result := LayoutCache.Node.HitTest(LocalPt);
+    Z := LayoutCache.Node.HitTest(LocalPt);
+    if Z <> ZONE_NONE then
+      Result := Z;
   end;
 end;
 
@@ -2656,44 +2824,43 @@ begin
   W := ARect.Width;
   H := ARect.Height;
 
-  // 检查是否已有缓存且尺寸完全一致
-  if not FCache.TryGetValue(AItem, LayoutCache) or
-     (Abs(LayoutCache.Width - W) > 0.5) or
-     (Abs(LayoutCache.Height - H) > 0.5) then
+  // 宽度改变或无缓存时才重建 DSL 树并 Measure；若仅高度变化则直接复排 Layout，避免双重构建
+  if not FCache.TryGetValue(AItem, LayoutCache) or (LayoutCache.Node = nil) or
+     (Abs(LayoutCache.Width - W) > 0.5) then
   begin
     LayoutCache.Node := BuildLayout(AItem);
     if LayoutCache.Node = nil then Exit;
 
-    // 以卡片局部原点 (0, 0, W, H) 执行唯一的度量与排版计算
     LayoutCache.Node.Measure(AContext, W, H);
     LayoutCache.Node.Layout(RectF(0, 0, W, H));
     LayoutCache.Width := W;
+    LayoutCache.Height := H;
+    FCache.AddOrSetValue(AItem, LayoutCache);
+  end
+  else if Abs(LayoutCache.Height - H) > 0.5 then
+  begin
+    LayoutCache.Node.Layout(RectF(0, 0, W, H));
     LayoutCache.Height := H;
     FCache.AddOrSetValue(AItem, LayoutCache);
   end;
 
   if LayoutCache.Node = nil then Exit;
 
-  // 120 FPS 高速滚动时直接在视口坐标处平移绘制已排版完成的节点树，彻底消除堆内存分配
   ACanvas.Save;
   try
     ACanvas.Translate(ARect.Left, ARect.Top);
     LayoutCache.Node.Draw(ACanvas, AContext);
 
-    // 通用零硬编码按压微反馈：支持任何颜色、任何位置与形状的按钮与卡片
     if AIsPressed then
     begin
-      if (APressedZoneID <> 0) and LayoutCache.Node.FindZone(APressedZoneID, ZoneBounds, ZoneRadius) then
+      if (APressedZoneID <> ZONE_NONE) and (APressedZoneID <> ZONE_CARD_MAIN) and
+         LayoutCache.Node.FindZone(APressedZoneID, ZoneBounds, ZoneRadius) then
       begin
-        // 精准命中的子热区按钮（叠加 15% 半透明纯黑遮罩，使任意原色自然变暗加深 15%）
-        ACanvas.DrawRoundRect(TSkRoundRect.Create(ZoneBounds, ZoneRadius, ZoneRadius),
-          AContext.FillPaint($26000000));
+        ACanvas.DrawRoundRect(ZoneBounds, ZoneRadius, ZoneRadius, AContext.FillPaint($26000000));
       end
       else if FEnableCardPressFeedback then
       begin
-        // 整张卡片主体按下：覆盖 4% 浅灰阴影
-        ACanvas.DrawRoundRect(TSkRoundRect.Create(RectF(0, 0, W, H), 8, 8),
-          AContext.FillPaint($0A000000));
+        ACanvas.DrawRoundRect(RectF(0, 0, W, H), 8, 8, AContext.FillPaint($0A000000));
       end;
     end;
   finally
@@ -2714,14 +2881,12 @@ end;
 
 procedure TDeclarativeCardRenderer.OnImageSwipe(AItem: TObject; const ADeltaX: Single);
 begin
-  if AItem <> nil then
-    FCache.Remove(AItem);
+  // 默认不销毁整卡 DSL 树缓存；需手势轮播的子类应直接更新内部轮播节点状态
 end;
 
 procedure TDeclarativeCardRenderer.OnImageSwipeEnd(AItem: TObject; const ADeltaX, AImgWidth: Single);
 begin
-  if AItem <> nil then
-    FCache.Remove(AItem);
+  // 默认不销毁整卡 DSL 树缓存
 end;
 
 function TDeclarativeCardRenderer.ResolveSwipeTarget(AItem: TObject; const ADeltaX, AImgWidth: Single;
@@ -2734,8 +2899,7 @@ end;
 
 procedure TDeclarativeCardRenderer.OnImageSwipeFinished(AItem: TObject; const AIndexDelta: Integer);
 begin
-  if AItem <> nil then
-    FCache.Remove(AItem);
+  // 默认不销毁整卡 DSL 树缓存
 end;
 
 end.

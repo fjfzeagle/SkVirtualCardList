@@ -9,7 +9,7 @@ uses
   FMX.StdCtrls, FMX.DialogService,
   SkVirtualList.Core, SkCardRenderers.Biz, FMX.Controls.Presentation,
   FMX.Objects,
-  Biz.OrderModel, Biz.OrderRenderer, SkAsync, SkImageCache;
+  Biz.OrderModel, Biz.OrderRenderer, SkAsync, SkImageCache, SkZones;
 
 type
   TViewMode = (vmProduct, vmMerchant, vmMixed, vmOrder);
@@ -824,11 +824,11 @@ begin
         FListView.Clear;
 
       for Item in AItems do
-        FListView.Items.Add(Item);
+        FListView.AddItem(Item);
 
       // 模拟在第 3 页达到上限（HasNextPage := False，底部自绘“— 已显示全部内容 —”）
       HasNextPage := (APage < 3);
-      FListView.FinishFetch(True, HasNextPage);
+      FListView.FinishFetch(True, HasNextPage, Length(AItems));
     end)
     .OnError(procedure(E: Exception)
     begin
@@ -870,7 +870,7 @@ begin
 
   if not ImageUrl.IsEmpty then
   begin
-    TSkImageCache.GetImageEx(ImageUrl, FListView.Context, nil, ImageState);
+    TSkImageCache.GetImageByTokenEx(ImageUrl, FListView.Context.SubscriberToken, nil, ImageState);
     if ImageState = isFailed then
     begin
       TSkImageCache.RetryUrl(ImageUrl);
