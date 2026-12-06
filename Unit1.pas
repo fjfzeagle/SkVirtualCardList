@@ -9,7 +9,7 @@ uses
   FMX.StdCtrls, FMX.DialogService,
   SkVirtualList.Core, SkCardRenderers.Biz, FMX.Controls.Presentation,
   FMX.Objects,
-  Biz.OrderModel, Biz.OrderRenderer, SkAsync, SkImageCache, SkZones;
+  Biz.OrderModel, Biz.OrderRenderer, SkAsync, SkImageCache, SkZones, SkUiDsl.Json;
 
 type
   TViewMode = (vmProduct, vmMerchant, vmMixed, vmOrder);
@@ -26,6 +26,8 @@ type
   private
     FListView: TSkVirtualListView;
     FRendererProduct: ISkCardRenderer;
+    FRendererProductNative: ISkCardRenderer;
+    FRendererProductJson: ISkCardRenderer;
     FRendererMerchant: ISkCardRenderer;
     FRendererOrder: ISkCardRenderer;
     FCurrentMode: TViewMode;
@@ -33,6 +35,8 @@ type
     BtnSimulateError: TButton;
     BtnTestPartial: TButton;
     BtnTestBadImage: TButton;
+    BtnTestJsonHot: TButton;
+    FUseJsonProduct: Boolean;
     FSimulateError: Boolean;
     FLoadTimer: TTimer;
     FInvalidateRequest: TProc;
@@ -54,6 +58,7 @@ type
     procedure HandleToggleErrorClick(Sender: TObject);
     procedure HandlePartialUpdateClick(Sender: TObject);
     procedure HandleBadImageClick(Sender: TObject);
+    procedure HandleJsonHotReloadClick(Sender: TObject);
   public
     destructor Destroy; override;
     procedure MouseWheel(Shift: TShiftState; WheelDelta: Integer; var Handled: Boolean); override;
@@ -223,12 +228,62 @@ begin
   BtnTestBadImage.Margins.Left := 4;
   BtnTestBadImage.Margins.Top := 8;
   BtnTestBadImage.Margins.Bottom := 8;
-  BtnTestBadImage.Margins.Right := 8;
+  BtnTestBadImage.Margins.Right := 2;
   BtnTestBadImage.Text := '坏图测试';
   BtnTestBadImage.OnClick := HandleBadImageClick;
 
+  // 动态创建并挂载“JSON热更新”切换按钮
+  FUseJsonProduct := False;
+  BtnTestJsonHot := TButton.Create(Self);
+  BtnTestJsonHot.Parent := HorzScrollBox1;
+  BtnTestJsonHot.Align := TAlignLayout.Left;
+  BtnTestJsonHot.Width := 78;
+  BtnTestJsonHot.Margins.Left := 4;
+  BtnTestJsonHot.Margins.Top := 8;
+  BtnTestJsonHot.Margins.Bottom := 8;
+  BtnTestJsonHot.Margins.Right := 8;
+  BtnTestJsonHot.Text := 'JSON:关';
+  BtnTestJsonHot.OnClick := HandleJsonHotReloadClick;
+
   // 1. 初始化各业务卡片渲染器
-  FRendererProduct := TSingleProductCardRenderer.Create;
+  FRendererProductNative := TSingleProductCardRenderer.Create;
+  FRendererProductJson := TJsonCardRenderer.Create(
+    '{' +
+    '  "spanCount": 1, "itemHeight": 146, "autoFitHeight": true,' +
+    '  "root": {' +
+    '    "type": "Box", "fill": "#FFFFFAF7", "strokeColor": "#FFFED7AA", "strokeWidth": 1, "radius": 10, "shadow": true, "padding": [8, 8, 8, 8],' +
+    '    "child": {' +
+    '      "type": "HStack", "flex": 1, "spacing": 10, "align": "start",' +
+    '      "children": [' +
+    '        {"type": "AsyncImage", "url": "{{ImageUrl}}", "width": 96, "height": 118, "radius": 8, "badge": "JSON热更", "badgeBgColor": "#FFEA580C", "bottomBar": "{{BottomTag}}", "favoriteHeart": true, "onClick": "ZONE_IMAGE_CAROUSEL"},' +
+    '        {' +
+    '          "type": "VStack", "flex": 1, "spacing": 4,' +
+    '          "children": [' +
+    '            {' +
+    '              "type": "HStack", "spacing": 6, "align": "center",' +
+    '              "children": [' +
+    '                {"type": "SkBadge", "visibleIf": "ShopTag", "text": "热更新模板", "fontSize": "FONT_SIZE_BADGE", "textColor": "#FFFFFFFF", "fill": "#FFEA580C", "radius": 3, "padding": [5, 1.5]},' +
+    '                {"type": "SkText", "text": "{{Title}}", "size": "FONT_SIZE_TITLE", "bold": true, "color": "#FF1A1A1A", "flex": 1}' +
+    '              ]' +
+    '            },' +
+    '            {"type": "SkText", "text": "{{Subtitle}}", "size": "FONT_SIZE_CAPTION", "color": "#FF78716C"},' +
+    '            {"type": "SkText", "text": "{{Address}}", "size": "FONT_SIZE_CAPTION", "color": "#FF9A9A9E", "wrap": true},' +
+    '            {"type": "Spacer", "flex": 1},' +
+    '            {' +
+    '              "type": "HStack", "justify": "between", "align": "center",' +
+    '              "children": [' +
+    '                {"type": "SkText", "text": "¥{{Price|0.0}}", "size": "FONT_SIZE_HERO_PRICE", "bold": true, "color": "#FFEA580C"},' +
+    '                {"type": "Box", "fill": "#FFEA580C", "radius": 14, "padding": [10, 5], "onClick": "ZONE_ACTION_BUY", "child": {"type": "SkText", "text": "立即抢购", "size": "FONT_SIZE_SUB", "bold": true, "color": "#FFFFFFFF"}}' +
+    '              ]' +
+    '            }' +
+    '          ]' +
+    '        }' +
+    '      ]' +
+    '    }' +
+    '  }' +
+    '}'
+  );
+  FRendererProduct := FRendererProductNative;
   FRendererMerchant := TDoubleMerchantCardRenderer.Create;
   FRendererOrder := TOrderCardRenderer.Create;
 
@@ -477,6 +532,26 @@ begin
     // 触发局部重绘：立即使 DSL 编译缓存失效，展现加载中脉冲动效，并随后回退到失败兜底图
     FListView.NotifyItemChanged(TargetIdx, False);
   end;
+end;
+
+procedure TForm1.HandleJsonHotReloadClick(Sender: TObject);
+begin
+  FUseJsonProduct := not FUseJsonProduct;
+  if FUseJsonProduct then
+  begin
+    BtnTestJsonHot.Text := 'JSON:开';
+    FRendererProduct := FRendererProductJson;
+  end
+  else
+  begin
+    BtnTestJsonHot.Text := 'JSON:关';
+    FRendererProduct := FRendererProductNative;
+  end;
+
+  FListView.RegisterRenderer(TProductItem, FRendererProduct);
+  if FCurrentMode = vmProduct then
+    FListView.Renderer := FRendererProduct;
+  FListView.UpdateLayout;
 end;
 
 procedure TForm1.LoadProductData;
@@ -892,6 +967,10 @@ begin
       TDialogService.ShowMessage('点击了商品多图轮播画廊: ' + Product.Title +
         Format(' (当前显示第 %d/%d 张图，可直接在图片上左右划动切换)',
           [Product.ActiveImageIndex + 1, Max(1, Length(Product.Images))]));
+    end
+    else if AZoneID = ZONE_FAVORITE_HEART then
+    begin
+      TDialogService.ShowMessage('点击了收藏红心 (ZONE_FAVORITE_HEART): ' + Product.Title);
     end
     else
     begin

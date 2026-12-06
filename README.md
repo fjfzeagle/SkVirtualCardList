@@ -14,6 +14,10 @@
   - 声明式 UI DSL 原语：`HStack`, `VStack`, `Box`, `Spacer`, `SkText`, `AsyncImage`, `Carousel`, `SkSvg`, `SkCircle`, `SkBadge`。
   - 支持 `Flex` 弹性伸缩、两端对齐（`Between`）、圆角阴影、折行缓存与二分断行排版（`MaxLines` 智能截断与省略号 `...`）及子热区精确绑定（`OnClick(AZoneID)`）。
   - `TDeclarativeCardRenderer`：声明式渲染基类，集成布局测量与坐标缓存（`TCachedLayout`）。
+- **[SkUiDsl.Json.pas](SkUiDsl.Json.pas)**：
+  - JSON 模板解析与热更新引擎：`TSkDslJsonBuilder` + `TJsonCardRenderer`，支持 `{{Field}}` RTTI 绑定、`visibleIf` 条件渲染、`repeat` 数组循环与 `ReloadFromJson` 运行时热更新。
+- **[tools/SkUiDslDesigner.html](tools/SkUiDslDesigner.html)**：
+  - 纯本地打开即用的单文件可视化 Flexbox 拖拽设计器，支持实时预览、JSON 双向导入导出与一键导出 Pascal `SkUiDsl` 代码。
 - **[SkImageCache.pas](SkImageCache.pas)**：
   - L1 内存字节预算 LRU 淘汰（默认 64MB 上限，按目标物理像素裁剪）+ L2 磁盘持久化（MD5 散列，默认 200MB 异步容量清理）。
   - 异步后台下载队列与最大 4 并发限流，锁外解码与下采样，基于 `SubscriberToken` 的多尺寸安全去重与生命周期注销。

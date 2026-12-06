@@ -12,6 +12,7 @@ uses
   SkImageCache in '../SkImageCache.pas',
   SkVirtualList.Core in '../SkVirtualList.Core.pas',
   SkUiDsl in '../SkUiDsl.pas',
+  SkUiDsl.Json in '../SkUiDsl.Json.pas',
   SkCardRenderers.Biz in '../SkCardRenderers.Biz.pas',
   Biz.OrderModel in '../Biz.OrderModel.pas',
   Biz.OrderRenderer in '../Biz.OrderRenderer.pas',
@@ -607,6 +608,81 @@ begin
   Assert(not SuccessCalled, 'OnSuccess must be skipped after Cancel');
 end;
 
+procedure TestJsonDslBuilderAndHotReload;
+const
+  JsonV1 =
+    '{"spanCount":1,"itemHeight":140,"autoFitHeight":true,' +
+    '"root":{"type":"Box","fill":"#FFFFFFFF","radius":8,"padding":8,' +
+    '"child":{"type":"HStack","spacing":10,"align":"start","children":[' +
+    '{"type":"AsyncImage","url":"","width":80,"height":80,"favoriteHeart":true,"onClick":"ZONE_IMAGE_CAROUSEL"},' +
+    '{"type":"VStack","flex":1,"spacing":4,"children":[' +
+    '{"type":"SkText","text":"{{Title}}","size":"FONT_SIZE_TITLE","bold":true},' +
+    '{"type":"SkBadge","visibleIf":"ShopTag","text":"{{ShopTag}}"},' +
+    '{"type":"Box","fill":"#FFE6432E","padding":[8,4],"onClick":"ZONE_ACTION_BUY","child":{"type":"SkText","text":"¥{{Price|0.0}}","size":"FONT_SIZE_PRICE","color":"#FFFFFFFF"}}]}]}}}';
+  JsonV2 =
+    '{"spanCount":1,"itemHeight":160,"autoFitHeight":false,' +
+    '"root":{"type":"Box","fill":"#FFFFF7ED","radius":10,"padding":10,' +
+    '"child":{"type":"SkText","text":"热更新后:{{Title}}","size":"FONT_SIZE_TITLE","onClick":"ZONE_BTN_PAY"}}}';
+  OrderJson =
+    '{"spanCount":1,"itemHeight":180,"autoFitHeight":true,' +
+    '"root":{"type":"Box","fill":"#FFFFFFFF","padding":10,"child":{"type":"VStack","spacing":4,"children":[' +
+    '{"type":"SkText","text":"{{OrderId}}","size":"FONT_SIZE_BODY"},' +
+    '{"type":"HStack","repeat":"Details","spacing":8,"children":[' +
+    '{"type":"AsyncImage","url":"","width":40,"height":40,"onClick":"ZONE_ORDER_IMAGE_BASE+$index"},' +
+    '{"type":"SkText","text":"{{ProductName}}","flex":1}]}]}}}';
+var
+  Context: TSkRenderContext;
+  RendererObj: TJsonCardRenderer;
+  Renderer: ISkCardRenderer;
+  Prod: TProductItem;
+  Order: TOrder;
+  Surface: ISkSurface;
+  H1, H2: Single;
+  HitZ: Integer;
+begin
+  Context := TSkRenderContext.Create;
+  Prod := TProductItem.Create;
+  Order := TOrder.Create('ORD001', '2026-12-06', '待发货');
+  RendererObj := TJsonCardRenderer.Create(JsonV1);
+  Renderer := RendererObj;
+  try
+    Prod.Title := 'JSON动态测试商品';
+    Prod.ShopTag := '官方直营';
+    Prod.Price := 99.5;
+
+    Surface := TSkSurface.MakeRaster(400, 300);
+    H1 := Renderer.GetItemHeight(Context, 380, Prod);
+    Assert(H1 >= 140, 'JSON card height must be measured');
+    Renderer.DrawCard(Surface.Canvas, Context, Prod, RectF(0, 0, 380, H1), False, ZONE_NONE);
+
+    // 验证热区与 favoriteHeart 解析正确
+    HitZ := Renderer.HitTestCard(Prod, RectF(0, 0, 380, H1), PointF(78, 18));
+    Assert(HitZ = ZONE_FAVORITE_HEART, 'JSON AsyncImage favoriteHeart must hit ZONE_FAVORITE_HEART');
+
+    // 验证 ReloadFromJson 热更新生效
+    RendererObj.ReloadFromJson(JsonV2);
+    H2 := Renderer.GetItemHeight(Context, 380, Prod);
+    Assert(SameValue(H2, 160, 0.1), 'ReloadFromJson must update itemHeight metadata');
+    Renderer.DrawCard(Surface.Canvas, Context, Prod, RectF(0, 0, 380, H2), False, ZONE_NONE);
+    HitZ := Renderer.HitTestCard(Prod, RectF(0, 0, 380, H2), PointF(30, 20));
+    Assert(HitZ = ZONE_BTN_PAY, 'Reloaded JSON template must bind new ZoneID');
+
+    // 验证 repeat 数组循环与 $index 热区偏移
+    Order.AddDetail('商品A', '', '规格1', 10, 1);
+    Order.AddDetail('商品B', '', '规格2', 20, 2);
+    RendererObj.ReloadFromJson(OrderJson);
+    H1 := Renderer.GetItemHeight(Context, 380, Order);
+    Renderer.DrawCard(Surface.Canvas, Context, Order, RectF(0, 0, 380, H1), False, ZONE_NONE);
+    HitZ := Renderer.HitTestCard(Order, RectF(0, 0, 380, H1), PointF(25, 95));
+    Assert(HitZ = ZONE_ORDER_IMAGE_BASE + 1, 'Repeat row #1 must compute ZONE_ORDER_IMAGE_BASE + $index');
+  finally
+    Renderer := nil;
+    Order.Free;
+    Prod.Free;
+    Context.Free;
+  end;
+end;
+
 begin
   try
     GlobalUseSkia := True;
@@ -625,6 +701,7 @@ begin
     TestSingleBuildOnDynamicCard;
     TestFontPoolingIsolation;
     TestAsyncCancel;
+    TestJsonDslBuilderAndHotReload;
     Writeln('All regression tests passed.');
   except
     on E: Exception do

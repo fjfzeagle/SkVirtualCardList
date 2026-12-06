@@ -1,0 +1,1504 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>SkUiDsl 可视化拖拽设计器 (Flexbox → JSON / Pascal)</title>
+<style>
+  :root {
+    --bg-app: #15171c;
+    --bg-panel: #1e2128;
+    --bg-card-panel: #262a33;
+    --bg-input: #14161b;
+    --border: #323744;
+    --text-main: #e6e9ef;
+    --text-sub: #9aa3b2;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --danger: #ef4444;
+    --zone: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; height: 100%; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; background: var(--bg-app); color: var(--text-main); font-size: 12px; overflow: hidden; }
+  button, input, select, textarea { font-family: inherit; font-size: 12px; color: var(--text-main); }
+
+  /* 顶部工具栏 */
+  .topbar {
+    height: 46px; background: var(--bg-panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; padding: 0 14px; gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 14px; letter-spacing: 0.3px; }
+  .brand-badge { background: linear-gradient(135deg, #e6432e, #f97316); color: #fff; padding: 2px 7px; border-radius: 4px; font-size: 11px; }
+  .toolbar-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    background: var(--bg-card-panel); border: 1px solid var(--border); color: var(--text-main);
+    padding: 5px 10px; border-radius: 5px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; transition: 0.15s;
+  }
+  .btn:hover { border-color: var(--accent); background: #2d3340; }
+  .btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary { background: #e6432e; border-color: #e6432e; color: #fff; font-weight: 600; }
+  .btn.primary:hover { background: #d03824; }
+  .btn.danger { color: #fca5a5; }
+  .btn.danger:hover { border-color: var(--danger); background: #3b1c20; }
+  .btn-sm { padding: 3px 7px; font-size: 11px; }
+
+  /* 主体三栏 */
+  .workspace { display: flex; height: calc(100vh - 46px); }
+  .left-pane { width: 270px; background: var(--bg-panel); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+  .center-pane { flex: 1; display: flex; flex-direction: column; overflow: hidden; background: #e9ecf1; position: relative; }
+  .right-pane { width: 390px; background: var(--bg-panel); border-left: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+
+  .pane-section-title {
+    padding: 8px 12px; font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px;
+    color: var(--text-sub); border-bottom: 1px solid var(--border); background: #191c22; display: flex; align-items: center; justify-content: space-between;
+  }
+
+  /* 预设与组件库 */
+  .preset-bar { padding: 8px; border-bottom: 1px solid var(--border); display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  .palette { padding: 8px; border-bottom: 1px solid var(--border); display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+  .palette-item {
+    background: var(--bg-card-panel); border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px;
+    cursor: grab; user-select: none; display: flex; align-items: center; justify-content: space-between; transition: 0.12s;
+  }
+  .palette-item:hover { border-color: var(--accent); background: #2c313d; }
+  .palette-item small { color: var(--text-sub); font-size: 10px; }
+
+  /* 大纲树 */
+  .tree-wrap { flex: 1; overflow-y: auto; padding: 6px; }
+  .tree-node {
+    display: flex; align-items: center; gap: 5px; padding: 4px 6px; border-radius: 4px; cursor: pointer;
+    border: 1px solid transparent; margin-bottom: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .tree-node:hover { background: #272b35; }
+  .tree-node.selected { background: rgba(59, 130, 246, 0.22); border-color: var(--accent); }
+  .tree-tag { font-size: 10px; padding: 1px 4px; border-radius: 3px; background: #313746; color: #93c5fd; flex-shrink: 0; }
+  .tree-tag.container { background: #2e3a2f; color: #86efac; }
+  .tree-label { color: var(--text-sub); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+  .tree-zone { color: var(--zone); font-size: 10px; margin-left: auto; flex-shrink: 0; }
+
+  /* 画布区 */
+  .canvas-toolbar {
+    height: 40px; background: #ffffff; border-bottom: 1px solid #d7dce4; color: #334155;
+    display: flex; align-items: center; justify-content: space-between; padding: 0 14px; gap: 10px;
+  }
+  .canvas-toolbar label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: #334155; }
+  .canvas-toolbar select, .canvas-toolbar input {
+    background: #f8fafc; color: #1e293b; border: 1px solid #cbd5e1; border-radius: 4px; padding: 3px 6px;
+  }
+  .canvas-stage {
+    flex: 1; overflow: auto; display: flex; flex-direction: column; align-items: center; justify-content: flex-start; padding: 36px 24px;
+    background-image: radial-gradient(#cbd5e1 1px, transparent 1px); background-size: 16px 16px;
+  }
+  .canvas-stage.no-grid { background-image: none; background: #f3f4f6; }
+  .canvas-frame { position: relative; transition: width 0.15s; }
+  .canvas-ruler {
+    font-size: 11px; color: #64748b; text-align: center; margin-bottom: 8px; font-family: Consolas, monospace;
+  }
+
+  /* 画布内 SkUiDsl 元素视觉样式 */
+  .dsl-node { position: relative; min-width: 0; }
+  .dsl-node.selected-outline::after {
+    content: ""; position: absolute; inset: 0; border: 1.5px solid #2563eb; border-radius: inherit;
+    pointer-events: none; z-index: 40; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18);
+  }
+  .dsl-node.drop-target::after {
+    content: ""; position: absolute; inset: 0; border: 2px dashed #10b981; border-radius: inherit;
+    background: rgba(16, 185, 129, 0.08); pointer-events: none; z-index: 45;
+  }
+  .dsl-node.zone-outline::before {
+    content: attr(data-zone); position: absolute; top: -1px; right: -1px; background: #f59e0b; color: #111827;
+    font-size: 9px; font-weight: 700; padding: 0 4px; border-radius: 0 4px 0 4px; pointer-events: none; z-index: 50;
+  }
+  .dsl-spacer-design {
+    border: 1px dashed rgba(148, 163, 184, 0.55); background: rgba(148, 163, 184, 0.08); min-height: 6px; min-width: 6px;
+  }
+
+  /* 右侧属性区 & 代码导出区 */
+  .inspector { flex: 1; overflow-y: auto; padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .prop-group { margin-bottom: 12px; background: var(--bg-card-panel); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+  .prop-group-title { font-size: 11px; font-weight: 700; color: #93c5fd; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+  .prop-row { display: grid; grid-template-columns: 92px 1fr; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .prop-row:last-child { margin-bottom: 0; }
+  .prop-row label { color: var(--text-sub); font-size: 11px; }
+  .prop-row input[type="text"], .prop-row input[type="number"], .prop-row select {
+    width: 100%; background: var(--bg-input); border: 1px solid var(--border); border-radius: 4px; padding: 4px 6px;
+  }
+  .color-input-wrap { display: flex; align-items: center; gap: 6px; }
+  .color-input-wrap input[type="color"] { width: 28px; height: 24px; padding: 0; border: 1px solid var(--border); background: none; cursor: pointer; border-radius: 4px; }
+
+  .code-panel { height: 270px; display: flex; flex-direction: column; background: #14161b; }
+  .code-tabs { display: flex; align-items: center; justify-content: space-between; background: #191c22; border-bottom: 1px solid var(--border); padding: 4px 8px; }
+  .tab-btns { display: flex; gap: 4px; }
+  .tab-btn { background: transparent; border: 1px solid transparent; color: var(--text-sub); padding: 4px 8px; border-radius: 4px; cursor: pointer; }
+  .tab-btn.active { background: var(--bg-card-panel); border-color: var(--border); color: #fff; font-weight: 600; }
+  .code-textarea {
+    flex: 1; width: 100%; background: #111317; color: #cbd5e1; border: none; padding: 10px; resize: none;
+    font-family: "Cascadia Code", Consolas, monospace; font-size: 11px; line-height: 1.45; outline: none;
+  }
+
+  .toast {
+    position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+    background: #111827; color: #fff; padding: 8px 16px; border-radius: 6px; border: 1px solid #374151;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.35); z-index: 999; opacity: 0; pointer-events: none; transition: 0.2s;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <span class="brand-badge">SkUiDsl</span>
+    <span>可视化 Flexbox 卡片设计器</span>
+  </div>
+  <div class="toolbar-group">
+    <button class="btn" id="btnToggleMode" title="切换模板占位符与模拟数据预览">预览模式：设计态 {{Field}}</button>
+    <button class="btn" id="btnToggleZone">热区轮廓：开</button>
+    <button class="btn" id="btnCopyJson">复制 JSON</button>
+    <button class="btn primary" id="btnCopyPascal">一键复制 Pascal SkUiDsl</button>
+  </div>
+</div>
+
+<div class="workspace">
+  <!-- 左栏：预设模板 + 组件库 + 节点树 -->
+  <div class="left-pane">
+    <div class="pane-section-title">预设业务模板（点击加载）</div>
+    <div class="preset-bar">
+      <button class="btn btn-sm" onclick="loadPreset('product')">单列商品卡</button>
+      <button class="btn btn-sm" onclick="loadPreset('merchant')">双列商家卡</button>
+      <button class="btn btn-sm" onclick="loadPreset('wechat')">微信小店卡</button>
+      <button class="btn btn-sm" onclick="loadPreset('order')">复合订单卡</button>
+    </div>
+
+    <div class="pane-section-title">组件库（拖拽或点击插入）</div>
+    <div class="palette" id="palette">
+      <div class="palette-item" draggable="true" data-type="Box"><span>Box</span><small>样式盒</small></div>
+      <div class="palette-item" draggable="true" data-type="HStack"><span>HStack</span><small>水平行</small></div>
+      <div class="palette-item" draggable="true" data-type="VStack"><span>VStack</span><small>垂直列</small></div>
+      <div class="palette-item" draggable="true" data-type="Spacer"><span>Spacer</span><small>弹簧</small></div>
+      <div class="palette-item" draggable="true" data-type="SkText"><span>SkText</span><small>文本</small></div>
+      <div class="palette-item" draggable="true" data-type="AsyncImage"><span>AsyncImage</span><small>图片</small></div>
+      <div class="palette-item" draggable="true" data-type="Carousel"><span>Carousel</span><small>轮播</small></div>
+      <div class="palette-item" draggable="true" data-type="SkBadge"><span>SkBadge</span><small>徽章</small></div>
+      <div class="palette-item" draggable="true" data-type="SkSvg"><span>SkSvg</span><small>矢量</small></div>
+      <div class="palette-item" draggable="true" data-type="SkCircle"><span>SkCircle</span><small>圆形</small></div>
+    </div>
+
+    <div class="pane-section-title">
+      <span>节点大纲树</span>
+      <span style="display:flex;gap:4px;">
+        <button class="btn btn-sm" onclick="moveSelected(-1)" title="上移">↑</button>
+        <button class="btn btn-sm" onclick="moveSelected(1)" title="下移">↓</button>
+        <button class="btn btn-sm" onclick="duplicateSelected()" title="复制">❐</button>
+        <button class="btn btn-sm danger" onclick="deleteSelected()" title="删除">✕</button>
+      </span>
+    </div>
+    <div class="tree-wrap" id="treeWrap"></div>
+  </div>
+
+  <!-- 中栏：实时 Flexbox 可视化画布 -->
+  <div class="center-pane">
+    <div class="canvas-toolbar">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <label>画布宽度：
+          <select id="selCanvasWidth" onchange="onCanvasWidthSelect(this.value)">
+            <option value="360">360px (单列标准)</option>
+            <option value="180">180px (双列标准)</option>
+            <option value="320">320px (窄屏单列)</option>
+            <option value="custom">自定义</option>
+          </select>
+        </label>
+        <input type="number" id="inpCanvasWidth" value="360" min="120" max="800" style="width:68px;" oninput="renderCanvas()" />
+      </div>
+      <div style="display:flex;align-items:center;gap:10px;">
+        <label><input type="checkbox" id="chkGrid" checked onchange="toggleGrid()" /> 网格背景</label>
+      </div>
+    </div>
+    <div class="canvas-stage" id="canvasStage">
+      <div class="canvas-ruler" id="canvasRuler">360px × Auto</div>
+      <div class="canvas-frame" id="canvasFrame"></div>
+    </div>
+  </div>
+
+  <!-- 右栏：属性面板 + JSON/Pascal 双向面板 -->
+  <div class="right-pane">
+    <div class="pane-section-title">属性检查器</div>
+    <div class="inspector" id="inspector"></div>
+
+    <div class="code-panel">
+      <div class="code-tabs">
+        <div class="tab-btns">
+          <button class="tab-btn active" id="tabJson" onclick="switchCodeTab('json')">JSON 模板 (双向)</button>
+          <button class="tab-btn" id="tabPascal" onclick="switchCodeTab('pascal')">Pascal SkUiDsl 代码</button>
+        </div>
+        <div style="display:flex;gap:4px;">
+          <button class="btn btn-sm" id="btnApplyJson" onclick="applyJsonFromEditor()">反向解析画布</button>
+          <button class="btn btn-sm" onclick="downloadJson()">下载 .json</button>
+        </div>
+      </div>
+      <textarea class="code-textarea" id="codeOutput" spellcheck="false"></textarea>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast">已复制</div>
+
+<script>
+// =========================================================================
+// 常量定义与模拟数据（与 SkZones / SkUiDsl 完全一致）
+// =========================================================================
+const FONT_TOKENS = {
+  FONT_SIZE_HERO_PRICE: 18.0,
+  FONT_SIZE_PRICE: 15.0,
+  FONT_SIZE_TITLE_LG: 14.5,
+  FONT_SIZE_TITLE: 13.5,
+  FONT_SIZE_BODY: 12.0,
+  FONT_SIZE_SUB: 11.0,
+  FONT_SIZE_CAPTION: 10.0,
+  FONT_SIZE_BADGE: 9.5,
+  FONT_SIZE_TINY: 8.5
+};
+
+const ZONE_OPTIONS = [
+  "", "ZONE_CARD_MAIN", "ZONE_IMAGE_CAROUSEL", "ZONE_FAVORITE_HEART",
+  "ZONE_ACTION_BUY", "ZONE_BTN_CANCEL", "ZONE_BTN_LOGISTICS", "ZONE_BTN_PAY",
+  "ZONE_ORDER_IMAGE_BASE+$index"
+];
+
+const SVG_ICONS = {
+  SVG_CART: "M7 18c-1.1 0-1.99.9-1.99 2S5.9 22 7 22s2-.9 2-2-.9-2-2-2zM1 2v2h2l3.6 7.59-1.35 2.45c-.16.28-.25.61-.25.96 0 1.1.9 2 2 2h12v-2H7.42c-.14 0-.25-.11-.25-.25l.03-.12.9-1.63h7.45c.75 0 1.41-.41 1.75-1.03l3.58-6.49c.08-.14.12-.31.12-.48 0-.55-.45-1-1-1H5.21l-.94-2H1zm16 16c-1.1 0-1.99.9-1.99 2s.89 2 1.99 2 2-.9 2-2-.9-2-2-2z",
+  SVG_CLOCK: "M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z",
+  SVG_PIN: "M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7zm0 9.5c-1.38 0-2.5-1.12-2.5-2.5s1.12-2.5 2.5-2.5 2.5 1.12 2.5 2.5-1.12 2.5-2.5 2.5z",
+  SVG_STAR: "M12 17.27L18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2 9.19 8.63 2 9.24l5.46 4.73L5.82 21z",
+  SVG_HEART: "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
+};
+
+const SAMPLE_DATA = {
+  Title: "【今日爆款】飞天茅台酒53度500ml",
+  ShopTag: "小店好货",
+  Subtitle: "起始日期：2026-10-01　终止日期：2026-10-30",
+  ShelfLife: "保质期365天",
+  Road: "科技大道商业中心",
+  Address: "地址：科技大道88号创新大厦1019室",
+  Price: 1678.9,
+  OriginalPrice: 1999.0,
+  PriceTag: "补贴价",
+  TagTop: "官方严选",
+  BottomTag: "顺丰冷链包邮",
+  ImageUrl: "sample://product",
+  Images: ["sample://product", "sample://merchant", "sample://product"],
+  AutoCruise: true,
+  SalesVolume: "月售 3200+",
+  Rating: 4.8,
+  OrderId: "YT202611030001",
+  OrderDate: "2026-11-03 14:20",
+  StatusText: "待发货",
+  TotalQty: 3,
+  TotalAmount: 1858.7,
+  Details: [
+    { ProductName: "飞天茅台酒53度500ml", SpecName: "官方正品 500ml 单瓶装", Price: 1678.9, Quantity: 1, ImageUrl: "sample://product" },
+    { ProductName: "五常稻花香大米5kg", SpecName: "2026新米 真空包装", Price: 89.9, Quantity: 2, ImageUrl: "sample://merchant" }
+  ]
+};
+
+// 生成本地离线 SVG DataURI 示例图片，保证无外网环境也能直观预览图片组件
+function makeSampleImgDataUri(kind) {
+  if (kind === "sample://merchant") {
+    return "data:image/svg+xml;utf8," + encodeURIComponent(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="300" height="220"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#f59e0b"/><stop offset="100%" stop-color="#ea580c"/></linearGradient></defs><rect width="300" height="220" fill="url(#g)"/><rect x="30" y="55" width="240" height="120" rx="10" fill="rgba(255,255,255,0.22)"/><text x="150" y="122" font-size="22" font-weight="bold" fill="#fff" text-anchor="middle" font-family="sans-serif">鲜丰水果体验店</text></svg>`
+    );
+  }
+  return "data:image/svg+xml;utf8," + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#fee2e2"/><stop offset="100%" stop-color="#fecaca"/></linearGradient></defs><rect width="240" height="240" fill="url(#g)"/><circle cx="120" cy="105" r="46" fill="#e6432e" opacity="0.85"/><rect x="70" y="162" width="100" height="16" rx="8" fill="#e6432e" opacity="0.5"/><text x="120" y="112" font-size="20" font-weight="bold" fill="#fff" text-anchor="middle" font-family="sans-serif">商品图</text></svg>`
+  );
+}
+
+// =========================================================================
+// 全局设计器状态
+// =========================================================================
+let uidCounter = 1;
+let docMeta = { spanCount: 1, itemHeight: 142, autoFitHeight: false };
+let rootNode = null;
+let selectedId = null;
+let previewDataMode = false;
+let showZoneOutline = true;
+let activeCodeTab = "json";
+let dragPayload = null; // { kind: 'palette'|'node', type?, nodeId? }
+
+function genId() { return "n_" + (uidCounter++); }
+
+function isContainerType(type) {
+  return type === "Box" || type === "HStack" || type === "VStack";
+}
+
+function createDefaultNode(type) {
+  const base = { _id: genId(), type };
+  switch (type) {
+    case "Box":
+      return { ...base, fill: "#FFFFFFFF", radius: 8, shadow: false, padding: [8, 8, 8, 8], children: [] };
+    case "HStack":
+      return { ...base, spacing: 8, align: "center", justify: "start", padding: [0, 0, 0, 0], children: [] };
+    case "VStack":
+      return { ...base, spacing: 4, align: "start", padding: [0, 0, 0, 0], children: [] };
+    case "Spacer":
+      return { ...base, flex: 1 };
+    case "SkText":
+      return { ...base, text: "示例文本", size: "FONT_SIZE_BODY", color: "#FF1A1A1A", bold: false, maxLines: 0, wrap: false };
+    case "AsyncImage":
+      return { ...base, url: "sample://product", width: 80, height: 80, fillWidth: false, radius: 6 };
+    case "Carousel":
+      return { ...base, images: ["sample://product", "sample://merchant"], width: 96, height: 114, radius: 6, showIndicator: true, autoCruise: false };
+    case "SkBadge":
+      return { ...base, text: "标签", fontSize: "FONT_SIZE_BADGE", textColor: "#FFE6432E", fill: "#1AE6432E", strokeColor: "#00000000", strokeWidth: 0, radius: 3, padding: [6, 2] };
+    case "SkSvg":
+      return { ...base, path: "SVG_STAR", width: 14, height: 14, color: "#FFE6432E" };
+    case "SkCircle":
+      return { ...base, radius: 10, fill: "#FFE6432E", strokeColor: "#00000000", strokeWidth: 0 };
+    default:
+      return base;
+  }
+}
+
+// 将原始 JSON（可能使用 Box.child 或 Box.children）归一化为内部树（统一用 children 数组）
+function normalizeTree(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const node = { ...raw, _id: genId() };
+  if (node.type === "Box") {
+    if (node.child && !Array.isArray(node.children)) {
+      node.children = [normalizeTree(node.child)];
+      delete node.child;
+    } else if (Array.isArray(node.children)) {
+      node.children = node.children.map(normalizeTree).filter(Boolean);
+    } else {
+      node.children = [];
+    }
+  } else if (node.type === "HStack" || node.type === "VStack") {
+    node.children = Array.isArray(node.children) ? node.children.map(normalizeTree).filter(Boolean) : [];
+  }
+  return node;
+}
+
+// 导出干净 JSON（去除 _id，单子 Box 使用 child 更符合 DSL 习惯）
+function exportCleanNode(node) {
+  const out = {};
+  Object.keys(node).forEach(k => {
+    if (k === "_id" || k === "children" || k === "child") return;
+    const v = node[k];
+    if (v === undefined || v === "" || v === null) return;
+    if (k === "padding" && Array.isArray(v) && v.every(x => Number(x) === 0)) return;
+    if ((k === "bold" || k === "strikethrough" || k === "wrap" || k === "center" || k === "favoriteHeart" || k === "shadow") && v === false) return;
+    if (k === "maxLines" && Number(v) === 0) return;
+    if (k === "flex" && Number(v) === 0) return;
+    out[k] = v;
+  });
+  if (node.type === "Box") {
+    const ch = node.children || [];
+    if (ch.length === 1) out.child = exportCleanNode(ch[0]);
+    else if (ch.length > 1) out.children = ch.map(exportCleanNode);
+  } else if (node.type === "HStack" || node.type === "VStack") {
+    out.children = (node.children || []).map(exportCleanNode);
+  }
+  return out;
+}
+
+function exportFullJsonObj() {
+  return {
+    spanCount: Number(docMeta.spanCount) || 1,
+    itemHeight: Number(docMeta.itemHeight) || 142,
+    autoFitHeight: Boolean(docMeta.autoFitHeight),
+    root: exportCleanNode(rootNode)
+  };
+}
+
+function findNodeAndParent(targetId, cur = rootNode, parent = null) {
+  if (!cur) return null;
+  if (cur._id === targetId) return { node: cur, parent };
+  if (Array.isArray(cur.children)) {
+    for (const c of cur.children) {
+      const res = findNodeAndParent(targetId, c, cur);
+      if (res) return res;
+    }
+  }
+  return null;
+}
+
+// =========================================================================
+// 预设业务模板
+// =========================================================================
+const PRESETS = {
+  product: {
+    spanCount: 1, itemHeight: 142, autoFitHeight: true,
+    root: {
+      type: "Box", fill: "#FFFFFFFF", radius: 8, shadow: true, padding: [8, 8, 8, 8],
+      child: {
+        type: "HStack", flex: 1, spacing: 10, align: "start",
+        children: [
+          { type: "Carousel", images: "{{Images}}", width: 96, height: 114, radius: 6, badge: "{{TagTop}}", bottomBar: "{{BottomTag}}", autoCruise: "{{AutoCruise}}", onClick: "ZONE_IMAGE_CAROUSEL" },
+          {
+            type: "VStack", flex: 1, spacing: 4,
+            children: [
+              {
+                type: "HStack", spacing: 6, align: "center",
+                children: [
+                  { type: "SkText", text: "{{Title}}", size: "FONT_SIZE_TITLE", bold: true, color: "#FF1A1A1A" },
+                  { type: "SkBadge", visibleIf: "ShopTag", text: "{{ShopTag}}", fontSize: "FONT_SIZE_BADGE", textColor: "#FFE65B32", fill: "#0DF87D56", strokeColor: "#FFF87D56", strokeWidth: 0.8, radius: 2, padding: [4, 1.5] }
+                ]
+              },
+              { type: "SkText", text: "{{Subtitle}}", size: "FONT_SIZE_CAPTION", color: "#FF6A6A6E" },
+              {
+                type: "HStack", spacing: 10, align: "center",
+                children: [
+                  { type: "SkSvg", path: "SVG_CLOCK", width: 11, height: 11, color: "#FFE6432E" },
+                  { type: "SkText", text: "{{ShelfLife}}", size: "FONT_SIZE_CAPTION", color: "#FFE6432E" },
+                  { type: "SkSvg", path: "SVG_PIN", width: 11, height: 11, color: "#FFE6432E" },
+                  { type: "SkText", text: "{{Road}}", size: "FONT_SIZE_CAPTION", color: "#FFE6432E" }
+                ]
+              },
+              { type: "SkText", text: "{{Address}}", size: "FONT_SIZE_CAPTION", color: "#FF9A9A9E", wrap: true },
+              { type: "Spacer", flex: 1 },
+              {
+                type: "HStack", justify: "between", align: "center",
+                children: [
+                  {
+                    type: "HStack", spacing: 5, align: "center",
+                    children: [
+                      { type: "SkText", text: "¥{{Price|0.0}}", size: "FONT_SIZE_PRICE", bold: true, color: "#FFE6432E" },
+                      { type: "SkBadge", visibleIf: "PriceTag", text: "{{PriceTag}}", fontSize: "FONT_SIZE_BADGE", textColor: "#FFE6432E", fill: "#1AE6432E", radius: 2, padding: [4, 1.5] },
+                      { type: "SkText", text: "¥{{OriginalPrice|0.0}}", size: "FONT_SIZE_CAPTION", color: "#FF999999", strikethrough: true }
+                    ]
+                  },
+                  {
+                    type: "Box", fill: "#FFE6432E", radius: 4, padding: [8, 4.5], onClick: "ZONE_ACTION_BUY",
+                    child: { type: "SkText", text: "加入购物车", size: "FONT_SIZE_SUB", bold: true, color: "#FFFFFFFF" }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  merchant: {
+    spanCount: 2, itemHeight: 202, autoFitHeight: true,
+    root: {
+      type: "Box", fill: "#FFFFFFFF", radius: 8, shadow: true,
+      child: {
+        type: "VStack", spacing: 0,
+        children: [
+          { type: "AsyncImage", url: "{{ImageUrl}}", height: 115, fillWidth: true, radiusTop: 8, onClick: "ZONE_IMAGE_CAROUSEL" },
+          {
+            type: "VStack", padding: [8, 6, 8, 8], spacing: 4,
+            children: [
+              { type: "SkText", text: "{{Title}}", size: "FONT_SIZE_BODY", bold: true, color: "#FF1A1A1A" },
+              {
+                type: "Box", visibleIf: "Rating>=4.7", fill: "#12FFB020", radius: 3, padding: [4, 2],
+                child: {
+                  type: "HStack", spacing: 3, align: "center",
+                  children: [
+                    { type: "SkSvg", path: "SVG_STAR", width: 9, height: 9, color: "#FFD48806" },
+                    { type: "SkText", text: "金牌老店 · 平台甄选极速达", size: "FONT_SIZE_TINY", color: "#FFD48806" }
+                  ]
+                }
+              },
+              { type: "SkText", text: "路段：{{Road}}", size: "FONT_SIZE_BADGE", color: "#FFE6432E" },
+              { type: "SkText", text: "地址：{{Address}}", size: "FONT_SIZE_BADGE", color: "#FF999999", maxLines: 1 },
+              {
+                type: "HStack", justify: "between", align: "center",
+                children: [
+                  { type: "SkText", text: "{{SalesVolume}}", size: "FONT_SIZE_BADGE", color: "#FF999999" },
+                  {
+                    type: "HStack", spacing: 2, align: "center",
+                    children: [
+                      { type: "SkSvg", path: "SVG_STAR", width: 11, height: 11, color: "#FFE6432E" },
+                      { type: "SkText", text: "{{Rating|0.0}}", size: "FONT_SIZE_SUB", bold: true, color: "#FFE6432E" }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  wechat: {
+    spanCount: 2, itemHeight: 270, autoFitHeight: true,
+    root: {
+      type: "Box", fill: "#FFFFFFFF", radius: 8, shadow: true,
+      child: {
+        type: "VStack", spacing: 0,
+        children: [
+          { type: "AsyncImage", url: "{{ImageUrl}}", height: 165, fillWidth: true, radiusTop: 8, favoriteHeart: true, onClick: "ZONE_IMAGE_CAROUSEL" },
+          {
+            type: "VStack", padding: [8, 8, 8, 8], spacing: 5, flex: 1,
+            children: [
+              {
+                type: "HStack", spacing: 4, align: "start",
+                children: [
+                  { type: "SkBadge", text: "品牌", fontSize: "FONT_SIZE_BADGE", textColor: "#FFB8741A", fill: "#FFFDF6EC", radius: 2, padding: [4, 1.5] },
+                  { type: "SkText", text: "{{Title}}", size: "FONT_SIZE_TITLE", color: "#FF1A1A1A", maxLines: 2, wrap: true, flex: 1 }
+                ]
+              },
+              {
+                type: "HStack", spacing: 6, align: "center",
+                children: [
+                  { type: "SkText", text: "11.11", size: "FONT_SIZE_SUB", bold: true, color: "#FFE6432E" },
+                  { type: "SkText", text: "214人赞过", size: "FONT_SIZE_CAPTION", color: "#FFFA8C16" },
+                  { type: "SkText", text: "运费险", size: "FONT_SIZE_CAPTION", color: "#FF8A8A8E" }
+                ]
+              },
+              { type: "Spacer", flex: 1 },
+              {
+                type: "HStack", justify: "between", align: "center",
+                children: [
+                  {
+                    type: "HStack", spacing: 2, align: "center",
+                    children: [
+                      { type: "SkText", text: "¥", size: "FONT_SIZE_CAPTION", bold: true, color: "#FFE6432E" },
+                      { type: "SkText", text: "{{Price|0.##}}", size: "FONT_SIZE_HERO_PRICE", bold: true, color: "#FFE6432E" },
+                      { type: "SkText", text: "新客价", size: "FONT_SIZE_CAPTION", color: "#FFE6432E" }
+                    ]
+                  },
+                  { type: "SkText", text: "已售 2000+", size: "FONT_SIZE_CAPTION", color: "#FF9E9E9E" }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  order: {
+    spanCount: 1, itemHeight: 200, autoFitHeight: true,
+    root: {
+      type: "Box", fill: "#FFFFFFFF", radius: 10, shadow: true, padding: [12, 12, 12, 12],
+      child: {
+        type: "VStack", spacing: 4,
+        children: [
+          {
+            type: "HStack", justify: "between", align: "center", padding: [0, 0, 0, 8],
+            children: [
+              {
+                type: "HStack", spacing: 6, align: "center",
+                children: [
+                  { type: "SkText", text: "单号: {{OrderId}}", size: "FONT_SIZE_BODY", color: "#FF6A6A6E" },
+                  { type: "SkText", text: "{{OrderDate}}", size: "FONT_SIZE_SUB", color: "#FF9A9A9E" }
+                ]
+              },
+              { type: "SkText", text: "{{StatusText}}", size: "FONT_SIZE_TITLE", bold: true, color: "#FFE6432E" }
+            ]
+          },
+          {
+            type: "HStack", repeat: "Details", spacing: 10, padding: [0, 6, 0, 6], align: "center",
+            children: [
+              { type: "AsyncImage", url: "{{ImageUrl}}", width: 56, height: 56, radius: 6, onClick: "ZONE_ORDER_IMAGE_BASE+$index" },
+              {
+                type: "VStack", spacing: 4, flex: 1,
+                children: [
+                  { type: "SkText", text: "{{ProductName}}", size: "FONT_SIZE_TITLE", bold: true, maxLines: 1 },
+                  { type: "SkText", text: "{{SpecName}}", size: "FONT_SIZE_SUB", color: "#FF8A8A8E" }
+                ]
+              },
+              {
+                type: "VStack", spacing: 2, align: "end",
+                children: [
+                  { type: "SkText", text: "¥{{Price|0.00}}", size: "FONT_SIZE_TITLE", bold: true, color: "#FF1A1A1A" },
+                  { type: "SkText", text: "x{{Quantity}}", size: "FONT_SIZE_SUB", color: "#FF8A8A8E" }
+                ]
+              }
+            ]
+          },
+          {
+            type: "HStack", justify: "between", align: "center", padding: [0, 8, 0, 0],
+            children: [
+              { type: "SkText", text: "共 {{TotalQty}} 件  实付 ¥{{TotalAmount|0.00}}", size: "FONT_SIZE_BODY", bold: true, color: "#FF1A1A1A" },
+              {
+                type: "HStack", spacing: 8, align: "center",
+                children: [
+                  { type: "SkBadge", text: "查看物流", fontSize: "FONT_SIZE_SUB", padding: [10, 5], radius: 12, fill: "#FFF5F5F7", textColor: "#FF4A4A4E", onClick: "ZONE_BTN_LOGISTICS" },
+                  { type: "SkBadge", text: "去支付", fontSize: "FONT_SIZE_SUB", padding: [12, 5], radius: 12, fill: "#FFE6432E", textColor: "#FFFFFFFF", onClick: "ZONE_BTN_PAY" }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+};
+
+function loadPreset(key) {
+  const tpl = PRESETS[key];
+  if (!tpl) return;
+  docMeta = {
+    spanCount: tpl.spanCount || 1,
+    itemHeight: tpl.itemHeight || 142,
+    autoFitHeight: Boolean(tpl.autoFitHeight)
+  };
+  const targetWidth = docMeta.spanCount >= 2 ? 180 : 360;
+  document.getElementById("inpCanvasWidth").value = targetWidth;
+  document.getElementById("selCanvasWidth").value = String(targetWidth);
+  rootNode = normalizeTree(JSON.parse(JSON.stringify(tpl.root)));
+  selectedId = rootNode._id;
+  refreshAll();
+}
+
+// =========================================================================
+// 工具函数：颜色转换、字号解析与数据插值
+// =========================================================================
+function argbToCss(str, fallback = "transparent") {
+  if (!str) return fallback;
+  let hex = str.trim();
+  if (hex.startsWith("$")) hex = hex.slice(1);
+  else if (hex.startsWith("#")) hex = hex.slice(1);
+  if (hex.length === 6) return "#" + hex;
+  if (hex.length === 8) {
+    const a = parseInt(hex.slice(0, 2), 16) / 255;
+    const r = parseInt(hex.slice(2, 4), 16);
+    const g = parseInt(hex.slice(4, 6), 16);
+    const b = parseInt(hex.slice(6, 8), 16);
+    return `rgba(${r},${g},${b},${a.toFixed(3)})`;
+  }
+  return fallback;
+}
+
+function argbToHex6(str) {
+  if (!str) return "#ffffff";
+  let hex = str.trim().replace(/^[$#]/, "");
+  if (hex.length === 8) hex = hex.slice(2);
+  if (hex.length === 6) return "#" + hex;
+  return "#ffffff";
+}
+
+function resolveFontPx(val, def = 12) {
+  if (typeof val === "number") return val;
+  if (typeof val === "string" && FONT_TOKENS[val] !== undefined) return FONT_TOKENS[val];
+  const n = parseFloat(val);
+  return isNaN(n) ? def : n;
+}
+
+function padToCss(pad) {
+  if (typeof pad === "number") return `${pad}px`;
+  if (!Array.isArray(pad)) return "0px";
+  if (pad.length === 1) return `${pad[0]}px`;
+  if (pad.length === 2) return `${pad[1]}px ${pad[0]}px`;
+  if (pad.length >= 4) return `${pad[1]}px ${pad[2]}px ${pad[3]}px ${pad[0]}px`;
+  return "0px";
+}
+
+function interpolatePreview(str, scopeObj) {
+  if (!previewDataMode || typeof str !== "string") return str || "";
+  return str.replace(/\{\{([^}]+)\}\}/g, (_, expr) => {
+    const [fieldRaw, fmt] = expr.split("|").map(s => s.trim());
+    const val = (scopeObj && scopeObj[fieldRaw] !== undefined) ? scopeObj[fieldRaw] : SAMPLE_DATA[fieldRaw];
+    if (val === undefined || val === null) return "";
+    if (typeof val === "number" && fmt) {
+      const m = fmt.match(/\.([0#]+)/);
+      if (m) return val.toFixed(m[1].length).replace(/\.?0+$/, s => fmt.includes("0") && !fmt.includes("#") ? s : "");
+    }
+    return String(val);
+  });
+}
+
+function evalVisiblePreview(cond, scopeObj) {
+  if (!previewDataMode || !cond) return true;
+  const c = cond.trim();
+  const m = c.match(/^([A-Za-z0-9_.]+)\s*(>=|<=|!=|=|>|<)\s*(.+)$/);
+  if (m) {
+    const val = (scopeObj && scopeObj[m[1]] !== undefined) ? scopeObj[m[1]] : SAMPLE_DATA[m[1]];
+    const n1 = Number(val), n2 = Number(m[3]);
+    if (!isNaN(n1) && !isNaN(n2)) {
+      if (m[2] === ">=") return n1 >= n2;
+      if (m[2] === "<=") return n1 <= n2;
+      if (m[2] === ">") return n1 > n2;
+      if (m[2] === "<") return n1 < n2;
+      if (m[2] === "=") return n1 === n2;
+      if (m[2] === "!=") return n1 !== n2;
+    }
+    return String(val) === m[3];
+  }
+  const neg = c.startsWith("!");
+  const key = neg ? c.slice(1).trim() : c;
+  const val = (scopeObj && scopeObj[key] !== undefined) ? scopeObj[key] : SAMPLE_DATA[key];
+  const truthy = Boolean(val) && String(val).trim() !== "";
+  return neg ? !truthy : truthy;
+}
+
+// =========================================================================
+// 画布 CSS Flexbox 实时渲染引擎
+// =========================================================================
+function buildDomNode(node, scopeObj = null) {
+  if (!evalVisiblePreview(node.visibleIf, scopeObj)) return null;
+
+  const el = document.createElement("div");
+  el.className = "dsl-node";
+  if (node._id === selectedId) el.classList.add("selected-outline");
+  if (showZoneOutline && node.onClick) {
+    el.classList.add("zone-outline");
+    el.setAttribute("data-zone", node.onClick);
+  }
+  el.dataset.nodeId = node._id;
+
+  if (node.flex && Number(node.flex) > 0) {
+    el.style.flex = `${node.flex} 1 0%`;
+  }
+
+  el.addEventListener("click", (e) => {
+    e.stopPropagation();
+    selectNode(node._id);
+  });
+
+  if (isContainerType(node.type)) {
+    el.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      el.classList.add("drop-target");
+    });
+    el.addEventListener("dragleave", () => el.classList.remove("drop-target"));
+    el.addEventListener("drop", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      el.classList.remove("drop-target");
+      handleDropIntoContainer(node._id);
+    });
+  }
+
+  const padCss = padToCss(node.padding);
+
+  if (node.type === "Box") {
+    el.style.display = "flex";
+    el.style.flexDirection = "column";
+    if (node.fill) el.style.backgroundColor = argbToCss(node.fill);
+    if (node.strokeColor && Number(node.strokeWidth) > 0) {
+      el.style.border = `${node.strokeWidth}px solid ${argbToCss(node.strokeColor)}`;
+    }
+    if (node.radius) el.style.borderRadius = `${node.radius}px`;
+    if (node.shadow) el.style.boxShadow = "0 2px 8px rgba(0,0,0,0.08)";
+    if (node.padding) el.style.padding = padCss;
+    if (node.width) el.style.width = `${node.width}px`;
+    if (node.height) el.style.height = `${node.height}px`;
+    if (!node.children || node.children.length === 0) {
+      el.style.minHeight = el.style.height || "28px";
+    }
+    renderChildList(el, node.children || [], scopeObj);
+  }
+  else if (node.type === "HStack" || node.type === "VStack") {
+    el.style.display = "flex";
+    el.style.flexDirection = node.type === "HStack" ? "row" : "column";
+    if (node.spacing) el.style.gap = `${node.spacing}px`;
+    if (node.padding) el.style.padding = padCss;
+    const alignMap = { start: "flex-start", center: "center", end: "flex-end", stretch: "stretch" };
+    el.style.alignItems = alignMap[node.align] || (node.type === "HStack" ? "center" : "stretch");
+    if (node.type === "HStack" && node.justify === "between") {
+      el.style.justifyContent = "space-between";
+    }
+    if (!node.children || node.children.length === 0) {
+      el.style.minHeight = "24px";
+      el.style.border = "1px dashed #cbd5e1";
+    }
+    renderChildList(el, node.children || [], scopeObj);
+  }
+  else if (node.type === "Spacer") {
+    if (node.width) el.style.width = `${node.width}px`;
+    if (node.height) el.style.height = `${node.height}px`;
+    if (!previewDataMode) el.classList.add("dsl-spacer-design");
+  }
+  else if (node.type === "SkText") {
+    el.textContent = interpolatePreview(node.text, scopeObj);
+    el.style.fontSize = `${resolveFontPx(node.size, 12)}px`;
+    el.style.lineHeight = "1.25";
+    el.style.color = argbToCss(node.color, "#333333");
+    if (node.bold) el.style.fontWeight = "700";
+    if (node.strikethrough) el.style.textDecoration = "line-through";
+    if (node.center) el.style.textAlign = "center";
+    if (node.maxLines && Number(node.maxLines) > 1) {
+      el.style.display = "-webkit-box";
+      el.style.webkitBoxOrient = "vertical";
+      el.style.webkitLineClamp = String(node.maxLines);
+      el.style.overflow = "hidden";
+    } else if (!node.wrap) {
+      el.style.whiteSpace = "nowrap";
+      el.style.overflow = "hidden";
+      el.style.textOverflow = "ellipsis";
+    } else {
+      el.style.wordBreak = "break-word";
+    }
+  }
+  else if (node.type === "AsyncImage" || node.type === "Carousel") {
+    el.style.overflow = "hidden";
+    el.style.flexShrink = "0";
+    el.style.backgroundColor = argbToCss(node.placeholder, "#f0f0f2");
+    if (node.fillWidth || !node.width) el.style.width = "100%";
+    else el.style.width = `${node.width}px`;
+    el.style.height = `${node.height || 100}px`;
+    if (node.radius) el.style.borderRadius = `${node.radius}px`;
+    else if (node.radiusTop) el.style.borderRadius = `${node.radiusTop}px ${node.radiusTop}px 0 0`;
+
+    let srcUrl = node.type === "AsyncImage" ? interpolatePreview(node.url, scopeObj) : "sample://product";
+    if (node.type === "Carousel" && previewDataMode && Array.isArray(SAMPLE_DATA.Images)) {
+      srcUrl = SAMPLE_DATA.Images[0];
+    }
+    const imgSrc = srcUrl.startsWith("sample://") || !srcUrl || srcUrl.includes("{{")
+      ? makeSampleImgDataUri(srcUrl.includes("merchant") ? "sample://merchant" : "sample://product")
+      : srcUrl;
+    const img = document.createElement("img");
+    img.src = imgSrc;
+    img.style.cssText = "width:100%;height:100%;object-fit:cover;display:block;";
+    el.appendChild(img);
+
+    const badgeTxt = interpolatePreview(node.badge, scopeObj);
+    if (badgeTxt) {
+      const b = document.createElement("div");
+      b.textContent = badgeTxt;
+      b.style.cssText = `position:absolute;left:0;top:0;height:16px;line-height:16px;padding:0 5px;font-size:9px;font-weight:700;color:#fff;background:${argbToCss(node.badgeBgColor, "rgba(230,67,46,0.92)")};border-bottom-right-radius:6px;`;
+      el.appendChild(b);
+    }
+    const barTxt = interpolatePreview(node.bottomBar, scopeObj);
+    if (barTxt) {
+      const bar = document.createElement("div");
+      bar.textContent = barTxt;
+      bar.style.cssText = `position:absolute;left:0;right:0;bottom:0;height:18px;line-height:18px;text-align:center;font-size:9px;color:#fff;background:${argbToCss(node.bottomBarBgColor, "rgba(32,32,34,0.69)")};`;
+      el.appendChild(bar);
+    }
+    if (node.type === "AsyncImage" && node.favoriteHeart) {
+      const heart = document.createElement("div");
+      heart.style.cssText = "position:absolute;right:7px;top:7px;width:22px;height:22px;border-radius:50%;background:rgba(255,255,255,0.94);border:0.6px solid rgba(0,0,0,0.1);display:flex;align-items:center;justify-content:center;";
+      heart.innerHTML = `<svg width="11" height="11" viewBox="0 0 24 24" fill="#e6432e"><path d="${SVG_ICONS.SVG_HEART}"/></svg>`;
+      el.appendChild(heart);
+    }
+    if (node.type === "Carousel" && node.showIndicator !== false) {
+      const dots = document.createElement("div");
+      const bottomOffset = barTxt ? 21 : 6;
+      dots.style.cssText = `position:absolute;left:50%;transform:translateX(-50%);bottom:${bottomOffset}px;height:9.5px;padding:0 5px;border-radius:5px;background:rgba(0,0,0,0.35);display:flex;align-items:center;gap:3.5px;`;
+      dots.innerHTML = `<span style="width:9px;height:3px;border-radius:2px;background:#fff;"></span><span style="width:3px;height:3px;border-radius:50%;background:rgba(255,255,255,0.55);"></span><span style="width:3px;height:3px;border-radius:50%;background:rgba(255,255,255,0.55);"></span>`;
+      el.appendChild(dots);
+    }
+  }
+  else if (node.type === "SkBadge") {
+    el.textContent = interpolatePreview(node.text, scopeObj);
+    el.style.display = "inline-flex";
+    el.style.alignItems = "center";
+    el.style.fontSize = `${resolveFontPx(node.fontSize, 9.5)}px`;
+    el.style.color = argbToCss(node.textColor, "#e6432e");
+    if (node.fill) el.style.backgroundColor = argbToCss(node.fill);
+    if (node.strokeColor && Number(node.strokeWidth) > 0) {
+      el.style.border = `${node.strokeWidth}px solid ${argbToCss(node.strokeColor)}`;
+    }
+    el.style.borderRadius = `${node.radius || 2}px`;
+    el.style.padding = padCss !== "0px" ? padCss : "1.5px 4px";
+    el.style.whiteSpace = "nowrap";
+    el.style.flexShrink = "0";
+  }
+  else if (node.type === "SkSvg") {
+    const w = node.width || 14, h = node.height || 14;
+    const pathD = SVG_ICONS[node.path] || node.path || SVG_ICONS.SVG_STAR;
+    el.style.width = `${w}px`;
+    el.style.height = `${h}px`;
+    el.style.flexShrink = "0";
+    el.style.display = "inline-flex";
+    el.innerHTML = `<svg width="${w}" height="${h}" viewBox="0 0 24 24" fill="${argbToCss(node.color, "#333333")}"><path d="${pathD}"/></svg>`;
+  }
+  else if (node.type === "SkCircle") {
+    const r = node.radius || 8;
+    el.style.width = `${r * 2}px`;
+    el.style.height = `${r * 2}px`;
+    el.style.borderRadius = "50%";
+    el.style.flexShrink = "0";
+    if (node.fill) el.style.backgroundColor = argbToCss(node.fill);
+    if (node.strokeColor && Number(node.strokeWidth) > 0) {
+      el.style.border = `${node.strokeWidth}px solid ${argbToCss(node.strokeColor)}`;
+    }
+  }
+  return el;
+}
+
+function renderChildList(parentEl, children, scopeObj) {
+  for (const child of children) {
+    if (child.repeat && previewDataMode && Array.isArray(SAMPLE_DATA[child.repeat])) {
+      for (const itemScope of SAMPLE_DATA[child.repeat]) {
+        const dom = buildDomNode(child, itemScope);
+        if (dom) parentEl.appendChild(dom);
+      }
+    } else {
+      const dom = buildDomNode(child, scopeObj);
+      if (dom) parentEl.appendChild(dom);
+    }
+  }
+}
+
+function renderCanvas() {
+  const frame = document.getElementById("canvasFrame");
+  const w = Math.max(120, Number(document.getElementById("inpCanvasWidth").value) || 360);
+  frame.style.width = `${w}px`;
+  frame.innerHTML = "";
+  const dom = buildDomNode(rootNode);
+  if (dom) frame.appendChild(dom);
+  requestAnimationFrame(() => {
+    document.getElementById("canvasRuler").textContent = `${w}px × ${Math.round(frame.getBoundingClientRect().height)}px`;
+  });
+}
+
+// =========================================================================
+// 大纲树与拖拽操作
+// =========================================================================
+function renderTree() {
+  const wrap = document.getElementById("treeWrap");
+  wrap.innerHTML = "";
+
+  function walk(node, depth) {
+    const row = document.createElement("div");
+    row.className = "tree-node" + (node._id === selectedId ? " selected" : "");
+    row.style.paddingLeft = `${6 + depth * 12}px`;
+    row.draggable = (node !== rootNode);
+
+    const tag = document.createElement("span");
+    tag.className = "tree-tag" + (isContainerType(node.type) ? " container" : "");
+    tag.textContent = node.type;
+    row.appendChild(tag);
+
+    const label = document.createElement("span");
+    label.className = "tree-label";
+    label.textContent = node.text || node.url || node.path || (node.repeat ? `repeat:${node.repeat}` : "");
+    row.appendChild(label);
+
+    if (node.onClick) {
+      const z = document.createElement("span");
+      z.className = "tree-zone";
+      z.textContent = `#${node.onClick}`;
+      row.appendChild(z);
+    }
+
+    row.onclick = () => selectNode(node._id);
+    row.ondragstart = (e) => { e.stopPropagation(); dragPayload = { kind: "node", nodeId: node._id }; };
+    if (isContainerType(node.type)) {
+      row.ondragover = (e) => { e.preventDefault(); row.style.borderColor = "#10b981"; };
+      row.ondragleave = () => { row.style.borderColor = "transparent"; };
+      row.ondrop = (e) => {
+        e.preventDefault();
+        row.style.borderColor = "transparent";
+        handleDropIntoContainer(node._id);
+      };
+    }
+
+    wrap.appendChild(row);
+    if (Array.isArray(node.children)) {
+      node.children.forEach(c => walk(c, depth + 1));
+    }
+  }
+  walk(rootNode, 0);
+}
+
+function handleDropIntoContainer(containerId) {
+  if (!dragPayload) return;
+  const targetFound = findNodeAndParent(containerId);
+  if (!targetFound || !isContainerType(targetFound.node.type)) return;
+
+  if (dragPayload.kind === "palette") {
+    const newNode = createDefaultNode(dragPayload.type);
+    targetFound.node.children.push(newNode);
+    selectedId = newNode._id;
+  } else if (dragPayload.kind === "node") {
+    if (dragPayload.nodeId === containerId) return;
+    // 防止把父节点拖进自己的子孙节点
+    if (findNodeAndParent(containerId, findNodeAndParent(dragPayload.nodeId)?.node)) return;
+    const srcFound = findNodeAndParent(dragPayload.nodeId);
+    if (srcFound && srcFound.parent) {
+      const idx = srcFound.parent.children.indexOf(srcFound.node);
+      srcFound.parent.children.splice(idx, 1);
+      targetFound.node.children.push(srcFound.node);
+      selectedId = srcFound.node._id;
+    }
+  }
+  dragPayload = null;
+  refreshAll();
+}
+
+function insertNodeFromPalette(type) {
+  const cur = findNodeAndParent(selectedId);
+  const newNode = createDefaultNode(type);
+  if (cur && isContainerType(cur.node.type)) {
+    cur.node.children.push(newNode);
+  } else if (cur && cur.parent) {
+    const idx = cur.parent.children.indexOf(cur.node);
+    cur.parent.children.splice(idx + 1, 0, newNode);
+  } else if (isContainerType(rootNode.type)) {
+    rootNode.children.push(newNode);
+  }
+  selectedId = newNode._id;
+  refreshAll();
+}
+
+function moveSelected(delta) {
+  const found = findNodeAndParent(selectedId);
+  if (!found || !found.parent) return;
+  const arr = found.parent.children;
+  const idx = arr.indexOf(found.node);
+  const next = idx + delta;
+  if (next < 0 || next >= arr.length) return;
+  [arr[idx], arr[next]] = [arr[next], arr[idx]];
+  refreshAll();
+}
+
+function duplicateSelected() {
+  const found = findNodeAndParent(selectedId);
+  if (!found || !found.parent) return;
+  const clone = normalizeTree(exportCleanNode(found.node));
+  const idx = found.parent.children.indexOf(found.node);
+  found.parent.children.splice(idx + 1, 0, clone);
+  selectedId = clone._id;
+  refreshAll();
+}
+
+function deleteSelected() {
+  const found = findNodeAndParent(selectedId);
+  if (!found || !found.parent) { showToast("根节点不可删除"); return; }
+  const idx = found.parent.children.indexOf(found.node);
+  found.parent.children.splice(idx, 1);
+  selectedId = found.parent._id;
+  refreshAll();
+}
+
+function selectNode(id) {
+  selectedId = id;
+  renderTree();
+  renderCanvas();
+  renderInspector();
+}
+
+// =========================================================================
+// 属性检查器动态表单
+// =========================================================================
+function propRow(label, inputEl) {
+  const row = document.createElement("div");
+  row.className = "prop-row";
+  const lbl = document.createElement("label");
+  lbl.textContent = label;
+  row.appendChild(lbl);
+  row.appendChild(inputEl);
+  return row;
+}
+
+function makeTextInput(val, onChange, placeholder = "") {
+  const inp = document.createElement("input");
+  inp.type = "text";
+  inp.value = val ?? "";
+  inp.placeholder = placeholder;
+  inp.oninput = () => onChange(inp.value);
+  return inp;
+}
+
+function makeNumInput(val, onChange, step = "1") {
+  const inp = document.createElement("input");
+  inp.type = "number";
+  inp.step = step;
+  inp.value = val ?? "";
+  inp.oninput = () => onChange(inp.value === "" ? undefined : Number(inp.value));
+  return inp;
+}
+
+function makeCheckInput(val, onChange) {
+  const inp = document.createElement("input");
+  inp.type = "checkbox";
+  inp.checked = Boolean(val);
+  inp.onchange = () => onChange(inp.checked);
+  return inp;
+}
+
+function makeColorInput(val, onChange) {
+  const wrap = document.createElement("div");
+  wrap.className = "color-input-wrap";
+  const picker = document.createElement("input");
+  picker.type = "color";
+  picker.value = argbToHex6(val);
+  const txt = document.createElement("input");
+  txt.type = "text";
+  txt.value = val ?? "";
+  txt.placeholder = "#FFFFFFFF";
+  picker.oninput = () => {
+    const oldHex = (txt.value || "").replace(/^[$#]/, "");
+    const alpha = oldHex.length === 8 ? oldHex.slice(0, 2) : "FF";
+    const nextVal = "#" + alpha.toUpperCase() + picker.value.slice(1).toUpperCase();
+    txt.value = nextVal;
+    onChange(nextVal);
+  };
+  txt.oninput = () => {
+    picker.value = argbToHex6(txt.value);
+    onChange(txt.value);
+  };
+  wrap.appendChild(picker);
+  wrap.appendChild(txt);
+  return wrap;
+}
+
+function makeSelectInput(val, options, onChange) {
+  const sel = document.createElement("select");
+  options.forEach(opt => {
+    const o = document.createElement("option");
+    o.value = opt;
+    o.textContent = opt || "(无)";
+    if (String(val || "") === String(opt)) o.selected = true;
+    sel.appendChild(o);
+  });
+  sel.onchange = () => onChange(sel.value);
+  return sel;
+}
+
+function renderInspector() {
+  const insp = document.getElementById("inspector");
+  insp.innerHTML = "";
+
+  // 1. 卡片全局元信息
+  const metaGrp = document.createElement("div");
+  metaGrp.className = "prop-group";
+  metaGrp.innerHTML = `<div class="prop-group-title">卡片全局属性 (Root Meta)</div>`;
+  metaGrp.appendChild(propRow("列数 Span", makeSelectInput(docMeta.spanCount, ["1", "2"], v => { docMeta.spanCount = Number(v); updateCodeOutput(); })));
+  metaGrp.appendChild(propRow("基准高度", makeNumInput(docMeta.itemHeight, v => { docMeta.itemHeight = v || 142; updateCodeOutput(); })));
+  metaGrp.appendChild(propRow("自适应高", makeCheckInput(docMeta.autoFitHeight, v => { docMeta.autoFitHeight = v; updateCodeOutput(); })));
+  insp.appendChild(metaGrp);
+
+  const found = findNodeAndParent(selectedId);
+  if (!found) return;
+  const n = found.node;
+  const mutate = (fn) => { fn(); renderCanvas(); renderTree(); updateCodeOutput(); };
+
+  // 2. 通用布局与逻辑属性
+  const genGrp = document.createElement("div");
+  genGrp.className = "prop-group";
+  genGrp.innerHTML = `<div class="prop-group-title"><span>${n.type} · 通用与交互</span></div>`;
+  if (n.type !== "SkCircle" && n.type !== "SkBadge") {
+    genGrp.appendChild(propRow("Flex 权重", makeNumInput(n.flex, v => mutate(() => { n.flex = v; }), "0.5")));
+  }
+  if (n.type !== "Spacer") {
+    const zoneWrap = document.createElement("div");
+    zoneWrap.style.display = "flex"; zoneWrap.style.gap = "4px";
+    const selZ = makeSelectInput(ZONE_OPTIONS.includes(n.onClick || "") ? (n.onClick || "") : "", ZONE_OPTIONS, v => mutate(() => { txtZ.value = v; n.onClick = v || undefined; }));
+    const txtZ = makeTextInput(n.onClick, v => mutate(() => { n.onClick = v || undefined; }), "热区ID或常量名");
+    zoneWrap.appendChild(selZ); zoneWrap.appendChild(txtZ);
+    genGrp.appendChild(propRow("OnClick 热区", zoneWrap));
+  }
+  genGrp.appendChild(propRow("visibleIf", makeTextInput(n.visibleIf, v => mutate(() => { n.visibleIf = v || undefined; }), "如 ShopTag 或 Rating>=4.7")));
+  if (isContainerType(n.type)) {
+    genGrp.appendChild(propRow("repeat 数组", makeTextInput(n.repeat, v => mutate(() => { n.repeat = v || undefined; }), "如 Details")));
+  }
+  insp.appendChild(genGrp);
+
+  // 3. 类型专属属性
+  const specGrp = document.createElement("div");
+  specGrp.className = "prop-group";
+  specGrp.innerHTML = `<div class="prop-group-title">${n.type} · 专属样式</div>`;
+
+  if (n.type === "Box") {
+    specGrp.appendChild(propRow("背景 Fill", makeColorInput(n.fill, v => mutate(() => { n.fill = v; }))));
+    specGrp.appendChild(propRow("描边色", makeColorInput(n.strokeColor, v => mutate(() => { n.strokeColor = v; }))));
+    specGrp.appendChild(propRow("描边宽", makeNumInput(n.strokeWidth, v => mutate(() => { n.strokeWidth = v; }), "0.5")));
+    specGrp.appendChild(propRow("圆角 Radius", makeNumInput(n.radius, v => mutate(() => { n.radius = v; }))));
+    specGrp.appendChild(propRow("阴影 Shadow", makeCheckInput(n.shadow, v => mutate(() => { n.shadow = v; }))));
+    specGrp.appendChild(propRow("内边距 L,T,R,B", makeTextInput(Array.isArray(n.padding) ? n.padding.join(",") : (n.padding ?? ""), v => mutate(() => { n.padding = v.split(",").map(Number).filter(x => !isNaN(x)); }))));
+    specGrp.appendChild(propRow("固定宽 Width", makeNumInput(n.width, v => mutate(() => { n.width = v; }))));
+    specGrp.appendChild(propRow("固定高 Height", makeNumInput(n.height, v => mutate(() => { n.height = v; }))));
+  }
+  else if (n.type === "HStack" || n.type === "VStack") {
+    specGrp.appendChild(propRow("间距 Spacing", makeNumInput(n.spacing, v => mutate(() => { n.spacing = v; }))));
+    specGrp.appendChild(propRow("交叉对齐 Align", makeSelectInput(n.align || (n.type === "HStack" ? "center" : "start"), ["start", "center", "end", "stretch"], v => mutate(() => { n.align = v; }))));
+    if (n.type === "HStack") {
+      specGrp.appendChild(propRow("主轴 Justify", makeSelectInput(n.justify || "start", ["start", "between"], v => mutate(() => { n.justify = v; }))));
+    }
+    specGrp.appendChild(propRow("内边距 L,T,R,B", makeTextInput(Array.isArray(n.padding) ? n.padding.join(",") : (n.padding ?? ""), v => mutate(() => { n.padding = v.split(",").map(Number).filter(x => !isNaN(x)); }))));
+  }
+  else if (n.type === "Spacer") {
+    specGrp.appendChild(propRow("固定宽 Width", makeNumInput(n.width, v => mutate(() => { n.width = v; }))));
+    specGrp.appendChild(propRow("固定高 Height", makeNumInput(n.height, v => mutate(() => { n.height = v; }))));
+  }
+  else if (n.type === "SkText") {
+    specGrp.appendChild(propRow("文本内容", makeTextInput(n.text, v => mutate(() => { n.text = v; }))));
+    const sizeOpts = ["", ...Object.keys(FONT_TOKENS)];
+    const szWrap = document.createElement("div"); szWrap.style.display = "flex"; szWrap.style.gap = "4px";
+    const selSz = makeSelectInput(FONT_TOKENS[n.size] ? n.size : "", sizeOpts, v => mutate(() => { if (v) { txtSz.value = v; n.size = v; } }));
+    const txtSz = makeTextInput(n.size, v => mutate(() => { n.size = isNaN(Number(v)) ? v : Number(v); }));
+    szWrap.appendChild(selSz); szWrap.appendChild(txtSz);
+    specGrp.appendChild(propRow("字号 Size", szWrap));
+    specGrp.appendChild(propRow("文字颜色", makeColorInput(n.color, v => mutate(() => { n.color = v; }))));
+    specGrp.appendChild(propRow("粗体 Bold", makeCheckInput(n.bold, v => mutate(() => { n.bold = v; }))));
+    specGrp.appendChild(propRow("删除线", makeCheckInput(n.strikethrough, v => mutate(() => { n.strikethrough = v; }))));
+    specGrp.appendChild(propRow("最大行数", makeNumInput(n.maxLines, v => mutate(() => { n.maxLines = v; }))));
+    specGrp.appendChild(propRow("多行折行 Wrap", makeCheckInput(n.wrap, v => mutate(() => { n.wrap = v; }))));
+    specGrp.appendChild(propRow("水平居中", makeCheckInput(n.center, v => mutate(() => { n.center = v; }))));
+  }
+  else if (n.type === "AsyncImage" || n.type === "Carousel") {
+    if (n.type === "AsyncImage") {
+      specGrp.appendChild(propRow("图片 URL", makeTextInput(n.url, v => mutate(() => { n.url = v; }))));
+    } else {
+      specGrp.appendChild(propRow("Images 绑定", makeTextInput(Array.isArray(n.images) ? n.images.join(",") : (n.images || ""), v => mutate(() => { n.images = v.includes("{{") ? v : v.split(",").map(s => s.trim()); }))));
+      specGrp.appendChild(propRow("自动巡航", makeTextInput(String(n.autoCruise ?? false), v => mutate(() => { n.autoCruise = v === "true" ? true : (v === "false" ? false : v); }))));
+      specGrp.appendChild(propRow("显示指示器", makeCheckInput(n.showIndicator !== false, v => mutate(() => { n.showIndicator = v; }))));
+    }
+    specGrp.appendChild(propRow("宽度 Width", makeNumInput(n.width, v => mutate(() => { n.width = v; }))));
+    specGrp.appendChild(propRow("高度 Height", makeNumInput(n.height, v => mutate(() => { n.height = v; }))));
+    specGrp.appendChild(propRow("撑满宽 FillWidth", makeCheckInput(n.fillWidth, v => mutate(() => { n.fillWidth = v; }))));
+    specGrp.appendChild(propRow("圆角 Radius", makeNumInput(n.radius, v => mutate(() => { n.radius = v; }))));
+    if (n.type === "AsyncImage") {
+      specGrp.appendChild(propRow("顶圆角 Top", makeNumInput(n.radiusTop, v => mutate(() => { n.radiusTop = v; }))));
+      specGrp.appendChild(propRow("收藏红心", makeCheckInput(n.favoriteHeart, v => mutate(() => { n.favoriteHeart = v; }))));
+    }
+    specGrp.appendChild(propRow("左上角标", makeTextInput(n.badge, v => mutate(() => { n.badge = v; }))));
+    specGrp.appendChild(propRow("底部横条", makeTextInput(n.bottomBar, v => mutate(() => { n.bottomBar = v; }))));
+  }
+  else if (n.type === "SkBadge") {
+    specGrp.appendChild(propRow("文本", makeTextInput(n.text, v => mutate(() => { n.text = v; }))));
+    specGrp.appendChild(propRow("字号", makeTextInput(n.fontSize, v => mutate(() => { n.fontSize = isNaN(Number(v)) ? v : Number(v); }))));
+    specGrp.appendChild(propRow("文字色", makeColorInput(n.textColor, v => mutate(() => { n.textColor = v; }))));
+    specGrp.appendChild(propRow("背景 Fill", makeColorInput(n.fill, v => mutate(() => { n.fill = v; }))));
+    specGrp.appendChild(propRow("描边色", makeColorInput(n.strokeColor, v => mutate(() => { n.strokeColor = v; }))));
+    specGrp.appendChild(propRow("描边宽", makeNumInput(n.strokeWidth, v => mutate(() => { n.strokeWidth = v; }), "0.5")));
+    specGrp.appendChild(propRow("圆角 Radius", makeNumInput(n.radius, v => mutate(() => { n.radius = v; }))));
+  }
+  else if (n.type === "SkSvg") {
+    specGrp.appendChild(propRow("图标 / Path", makeSelectInput(SVG_ICONS[n.path] ? n.path : "", ["", ...Object.keys(SVG_ICONS)], v => mutate(() => { if (v) n.path = v; }))));
+    specGrp.appendChild(propRow("宽度", makeNumInput(n.width, v => mutate(() => { n.width = v; }))));
+    specGrp.appendChild(propRow("高度", makeNumInput(n.height, v => mutate(() => { n.height = v; }))));
+    specGrp.appendChild(propRow("颜色", makeColorInput(n.color, v => mutate(() => { n.color = v; }))));
+  }
+  else if (n.type === "SkCircle") {
+    specGrp.appendChild(propRow("半径 Radius", makeNumInput(n.radius, v => mutate(() => { n.radius = v; }))));
+    specGrp.appendChild(propRow("填充 Fill", makeColorInput(n.fill, v => mutate(() => { n.fill = v; }))));
+    specGrp.appendChild(propRow("描边色", makeColorInput(n.strokeColor, v => mutate(() => { n.strokeColor = v; }))));
+    specGrp.appendChild(propRow("描边宽", makeNumInput(n.strokeWidth, v => mutate(() => { n.strokeWidth = v; }), "0.5")));
+  }
+  insp.appendChild(specGrp);
+}
+
+// =========================================================================
+// Pascal SkUiDsl 代码生成器
+// =========================================================================
+function pasColor(str) {
+  let hex = (str || "#FFFFFFFF").trim().replace(/^[$#]/, "");
+  if (hex.length === 6) hex = "FF" + hex;
+  return "$" + hex.toUpperCase();
+}
+
+function pasStr(str) {
+  return "'" + String(str || "").replace(/'/g, "''") + "'";
+}
+
+function pasFontSize(sz) {
+  if (typeof sz === "string" && FONT_TOKENS[sz] !== undefined) return sz;
+  return String(sz ?? 12);
+}
+
+function generatePascalNode(node, indent = 2) {
+  const pad = " ".repeat(indent);
+  const tail = [];
+  if (node.flex && Number(node.flex) > 0) tail.push(`.Flex(${node.flex})`);
+  if (node.onClick) tail.push(`.OnClick(${node.onClick})`);
+
+  if (node.type === "Box") {
+    const ops = [];
+    if (node.fill) ops.push(`.Fill(${pasColor(node.fill)})`);
+    if (node.strokeColor && Number(node.strokeWidth) > 0) ops.push(`.Stroke(${pasColor(node.strokeColor)}, ${node.strokeWidth})`);
+    if (node.radius) ops.push(`.Radius(${node.radius})`);
+    if (node.shadow) ops.push(`.Shadow(True)`);
+    if (Array.isArray(node.padding) && node.padding.some(x => x > 0)) ops.push(`.Padding(${node.padding.join(", ")})`);
+    if (node.width && node.height) ops.push(`.Size(${node.width}, ${node.height})`);
+    else {
+      if (node.width) ops.push(`.Width(${node.width})`);
+      if (node.height) ops.push(`.Height(${node.height})`);
+    }
+    const ch = node.children || [];
+    let body = `Box${ops.join("")}${tail.join("")}`;
+    if (ch.length === 1) {
+      return `${pad}${body}.Child(\n${generatePascalNode(ch[0], indent + 2)}\n${pad})`;
+    } else if (ch.length > 1) {
+      return `${pad}${body}.Children([\n${ch.map(c => generatePascalNode(c, indent + 2)).join(",\n")}\n${pad}])`;
+    }
+    return `${pad}${body}`;
+  }
+  if (node.type === "HStack" || node.type === "VStack") {
+    const ops = [];
+    if (node.spacing) ops.push(`.Spacing(${node.spacing})`);
+    if (node.align === "start") ops.push(".AlignStart");
+    else if (node.align === "center") ops.push(".AlignCenter");
+    else if (node.align === "end") ops.push(".AlignEnd");
+    else if (node.align === "stretch") ops.push(".AlignStretch");
+    if (node.type === "HStack" && node.justify === "between") ops.push(".Between");
+    if (Array.isArray(node.padding) && node.padding.some(x => x > 0)) ops.push(`.Padding(${node.padding.join(", ")})`);
+    const ch = node.children || [];
+    const head = `${node.type}${ops.join("")}${tail.join("")}`;
+    if (ch.length === 0) return `${pad}${head}`;
+    return `${pad}${head}.Children([\n${ch.map(c => generatePascalNode(c, indent + 2)).join(",\n")}\n${pad}])`;
+  }
+  if (node.type === "Spacer") {
+    if (node.width || node.height) return `${pad}Spacer(${node.width || 0}, ${node.height || 0})${tail.join("")}`;
+    return `${pad}Spacer${tail.join("")}`;
+  }
+  if (node.type === "SkText") {
+    const ops = [];
+    if (node.bold) ops.push(".Bold");
+    if (node.size !== undefined) ops.push(`.Size(${pasFontSize(node.size)})`);
+    if (node.color) ops.push(`.Color(${pasColor(node.color)})`);
+    if (node.strikethrough) ops.push(".Strikethrough(True)");
+    if (node.maxLines) ops.push(`.MaxLines(${node.maxLines})`);
+    if (node.wrap) ops.push(".Wrap(True)");
+    if (node.center) ops.push(".Center(True)");
+    return `${pad}SkText(${pasStr(node.text)})${ops.join("")}${tail.join("")}`;
+  }
+  if (node.type === "AsyncImage") {
+    const ops = [];
+    if (node.width && node.height) ops.push(`.Size(${node.width}, ${node.height})`);
+    else {
+      if (node.width) ops.push(`.Width(${node.width})`);
+      if (node.height) ops.push(`.Height(${node.height})`);
+    }
+    if (node.fillWidth) ops.push(".FillWidth(True)");
+    if (node.radius) ops.push(`.Radius(${node.radius})`);
+    else if (node.radiusTop) ops.push(`.RadiusTop(${node.radiusTop})`);
+    if (node.badge) ops.push(`.Badge(${pasStr(node.badge)})`);
+    if (node.bottomBar) ops.push(`.BottomBar(${pasStr(node.bottomBar)})`);
+    if (node.favoriteHeart) ops.push(".FavoriteHeart(True)");
+    return `${pad}AsyncImage(${pasStr(node.url)})${ops.join("")}${tail.join("")}`;
+  }
+  if (node.type === "Carousel") {
+    const ops = [];
+    if (node.width && node.height) ops.push(`.Size(${node.width}, ${node.height})`);
+    if (node.radius) ops.push(`.Radius(${node.radius})`);
+    if (node.badge) ops.push(`.Badge(${pasStr(node.badge)})`);
+    if (node.bottomBar) ops.push(`.BottomBar(${pasStr(node.bottomBar)})`);
+    if (node.showIndicator === false) ops.push(".ShowIndicator(False)");
+    const arrArg = Array.isArray(node.images) ? `[${node.images.map(pasStr).join(", ")}]` : "P.Images";
+    return `${pad}Carousel(${arrArg})${ops.join("")}${tail.join("")}`;
+  }
+  if (node.type === "SkBadge") {
+    const ops = [];
+    if (node.fontSize) ops.push(`.FontSize(${pasFontSize(node.fontSize)})`);
+    if (node.textColor) ops.push(`.TextColor(${pasColor(node.textColor)})`);
+    if (node.fill) ops.push(`.Fill(${pasColor(node.fill)})`);
+    if (node.strokeColor && Number(node.strokeWidth) > 0) ops.push(`.Stroke(${pasColor(node.strokeColor)}, ${node.strokeWidth})`);
+    if (node.radius) ops.push(`.Radius(${node.radius})`);
+    if (Array.isArray(node.padding) && node.padding.length >= 2) ops.push(`.Padding(${node.padding[0]}, ${node.padding[1]})`);
+    return `${pad}SkBadge(${pasStr(node.text)})${ops.join("")}${tail.join("")}`;
+  }
+  if (node.type === "SkSvg") {
+    return `${pad}SkSvg(${SVG_ICONS[node.path] ? node.path : pasStr(node.path)}).Size(${node.width || 16}, ${node.height || 16}).Color(${pasColor(node.color || "#FF333333")})${tail.join("")}`;
+  }
+  if (node.type === "SkCircle") {
+    const ops = [];
+    if (node.fill) ops.push(`.Fill(${pasColor(node.fill)})`);
+    if (node.strokeColor && Number(node.strokeWidth) > 0) ops.push(`.Stroke(${pasColor(node.strokeColor)}, ${node.strokeWidth})`);
+    return `${pad}SkCircle(${node.radius || 8})${ops.join("")}${tail.join("")}`;
+  }
+  return `${pad}// Unknown node: ${node.type}`;
+}
+
+function generateFullPascal() {
+  return `// 由 SkUiDsl 可视化设计器自动生成 (SpanCount=${docMeta.spanCount}, ItemHeight=${docMeta.itemHeight}, AutoFitHeight=${docMeta.autoFitHeight})\n` +
+    `function TCustomCardRenderer.BuildLayout(AItem: TObject): IUiNode;\nbegin\n  Result :=\n${generatePascalNode(rootNode, 4)};\nend;`;
+}
+
+// =========================================================================
+// 双向代码导出与交互绑定的控制逻辑
+// =========================================================================
+function updateCodeOutput() {
+  const ta = document.getElementById("codeOutput");
+  if (activeCodeTab === "json") {
+    ta.value = JSON.stringify(exportFullJsonObj(), null, 2);
+    ta.readOnly = false;
+  } else {
+    ta.value = generateFullPascal();
+    ta.readOnly = true;
+  }
+}
+
+function switchCodeTab(tab) {
+  activeCodeTab = tab;
+  document.getElementById("tabJson").classList.toggle("active", tab === "json");
+  document.getElementById("tabPascal").classList.toggle("active", tab === "pascal");
+  document.getElementById("btnApplyJson").style.display = tab === "json" ? "inline-flex" : "none";
+  updateCodeOutput();
+}
+
+function applyJsonFromEditor() {
+  try {
+    const parsed = JSON.parse(document.getElementById("codeOutput").value);
+    docMeta.spanCount = parsed.spanCount || 1;
+    docMeta.itemHeight = parsed.itemHeight || 142;
+    docMeta.autoFitHeight = Boolean(parsed.autoFitHeight);
+    rootNode = normalizeTree(parsed.root || parsed);
+    selectedId = rootNode._id;
+    refreshAll();
+    showToast("JSON 已成功反向渲染到画布");
+  } catch (err) {
+    alert("JSON 格式错误：" + err.message);
+  }
+}
+
+function downloadJson() {
+  const blob = new Blob([JSON.stringify(exportFullJsonObj(), null, 2)], { type: "application/json;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "card_template.json";
+  a.click();
+}
+
+function onCanvasWidthSelect(val) {
+  if (val !== "custom") {
+    document.getElementById("inpCanvasWidth").value = val;
+    renderCanvas();
+  }
+}
+
+function toggleGrid() {
+  document.getElementById("canvasStage").classList.toggle("no-grid", !document.getElementById("chkGrid").checked);
+}
+
+function refreshAll() {
+  renderTree();
+  renderCanvas();
+  renderInspector();
+  updateCodeOutput();
+}
+
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  setTimeout(() => t.classList.remove("show"), 1800);
+}
+
+// 绑定事件与拖拽
+document.querySelectorAll(".palette-item").forEach(item => {
+  item.addEventListener("dragstart", () => {
+    dragPayload = { kind: "palette", type: item.dataset.type };
+  });
+  item.addEventListener("click", () => insertNodeFromPalette(item.dataset.type));
+});
+
+document.getElementById("btnToggleMode").onclick = function () {
+  previewDataMode = !previewDataMode;
+  this.classList.toggle("active", previewDataMode);
+  this.textContent = previewDataMode ? "预览模式：真实模拟数据" : "预览模式：设计态 {{Field}}";
+  renderCanvas();
+};
+
+document.getElementById("btnToggleZone").onclick = function () {
+  showZoneOutline = !showZoneOutline;
+  this.classList.toggle("active", showZoneOutline);
+  this.textContent = showZoneOutline ? "热区轮廓：开" : "热区轮廓：关";
+  renderCanvas();
+};
+
+document.getElementById("btnCopyJson").onclick = () => {
+  navigator.clipboard.writeText(JSON.stringify(exportFullJsonObj(), null, 2));
+  showToast("已复制 JSON 模板到剪贴板");
+};
+
+document.getElementById("btnCopyPascal").onclick = () => {
+  navigator.clipboard.writeText(generateFullPascal());
+  showToast("已复制 Pascal SkUiDsl 代码到剪贴板");
+};
+
+// 默认加载单列商品卡
+loadPreset("product");
+</script>
+</body>
+</html>
+

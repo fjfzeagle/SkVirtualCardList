@@ -8,6 +8,7 @@ uses
   SkZones in 'SkZones.pas',
   SkVirtualList.Core in 'SkVirtualList.Core.pas',
   SkUiDsl in 'SkUiDsl.pas',
+  SkUiDsl.Json in 'SkUiDsl.Json.pas',
   SkCardRenderers.Biz in 'SkCardRenderers.Biz.pas',
   Biz.OrderModel in 'Biz.OrderModel.pas',
   Biz.OrderRenderer in 'Biz.OrderRenderer.pas',

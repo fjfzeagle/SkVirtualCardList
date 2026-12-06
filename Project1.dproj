@@ -311,6 +311,7 @@
         <DCCReference Include="SkZones.pas"/>
         <DCCReference Include="SkVirtualList.Core.pas"/>
         <DCCReference Include="SkUiDsl.pas"/>
+        <DCCReference Include="SkUiDsl.Json.pas"/>
         <DCCReference Include="SkCardRenderers.Biz.pas"/>
         <DCCReference Include="Biz.OrderModel.pas"/>
         <DCCReference Include="Biz.OrderRenderer.pas"/>
